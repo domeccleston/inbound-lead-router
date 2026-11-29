@@ -1,0 +1,24 @@
+{
+  "name": "inbound-lead-router",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch src/server.ts",
+    "start": "bun src/server.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun test",
+    "backtest": "bun scripts/backtest-routing.ts",
+    "trigger:dev": "bunx trigger.dev@4.5.3 dev",
+    "trigger:deploy": "bunx trigger.dev@4.5.3 deploy"
+  },
+  "dependencies": {
+    "@trigger.dev/sdk": "4.5.3",
+    "hono": "^4.7.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.15",
+    "typescript": "^5.8.3"
+  }
+}
