@@ -1,7 +1,7 @@
 {
   "name": "inbound-lead-router",
   "version": "0.1.0",
-  "description": "Lightweight, fork-and-deploy inbound lead router: real-time enrichment, CRM owner stickiness, Cal.com instant booking, Trigger.dev async recovery, and an independent Slack delivery watchdog.",
+  "description": "Inbound lead routing in TypeScript: enrich on submit, redirect qualified leads to Cal.com, sync CRM and bookings asynchronously.",
   "license": "MIT",
   "repository": {
     "type": "git",
