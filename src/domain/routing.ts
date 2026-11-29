@@ -92,6 +92,57 @@ export function evaluateLeadRoute(input: RoutingDecisionInput): RoutingDecision 
   };
 }
 
+export interface DeepEnrichmentReconciliation {
+  decision: RoutingDecision;
+  resolvedDomain: string;
+  companyName: string | null;
+  /**
+   * True when the fast browser pass sent the prospect to the fallback page
+   * (e.g. PDL miss or email-only domain alias), but deeper async enrichment
+   * subsequently proved they qualified for an instant booking link.
+   */
+  needsBookingOutreach: boolean;
+}
+
+/**
+ * Re-evaluates a lead after slower async enrichment finishes in the background
+ * worker. Flags `needsBookingOutreach` whenever a qualified buyer missed the
+ * instant booking redirect so an AE/SDR can send their direct booking link.
+ */
+export function reconcileDeepEnrichment(input: {
+  leadUuid: string;
+  email: string;
+  submittedDomain: string;
+  browserBookingOffered: boolean;
+  deepEnrichment: CompanyEnrichment;
+  accountOwner: AccountOwner | null;
+  help?: string | null;
+  support?: string | null;
+  ipCountry?: string | null;
+}): DeepEnrichmentReconciliation {
+  const resolvedDomain =
+    input.deepEnrichment.canonicalDomain?.trim().toLowerCase() ||
+    input.submittedDomain;
+
+  const decision = evaluateLeadRoute({
+    leadUuid: input.leadUuid,
+    email: input.email,
+    domain: input.submittedDomain,
+    enrichment: input.deepEnrichment,
+    accountOwner: input.accountOwner,
+    help: input.help,
+    support: input.support,
+    ipCountry: input.ipCountry,
+  });
+
+  return {
+    decision,
+    resolvedDomain,
+    companyName: input.deepEnrichment.name,
+    needsBookingOutreach: decision.showBooking && !input.browserBookingOffered,
+  };
+}
+
 /**
  * Emit one structured JSON log line per routing decision so you can audit
  * unresolved rates, tier splits, and latency directly in Vercel/CloudWatch logs.

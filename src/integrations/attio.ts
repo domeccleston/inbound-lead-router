@@ -10,6 +10,21 @@ export function resetWorkspaceMembersCache(): void {
   workspaceMembersCache = null;
 }
 
+async function getWorkspaceMembersMap(): Promise<Record<string, string>> {
+  if (!workspaceMembersCache) {
+    const data = await attioJson<{
+      data?: Array<{ id?: { workspace_member_id?: string }; email_address?: string }>;
+    }>("/workspace_members");
+    workspaceMembersCache = {};
+    for (const member of data?.data ?? []) {
+      if (member.id?.workspace_member_id && member.email_address) {
+        workspaceMembersCache[member.id.workspace_member_id] = member.email_address;
+      }
+    }
+  }
+  return workspaceMembersCache;
+}
+
 async function attioFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const apiKey = process.env.ATTIO_API_KEY;
   if (!apiKey) throw new Error("ATTIO_API_KEY is not set");
@@ -63,18 +78,16 @@ export async function attioJson<T>(
 }
 
 async function getWorkspaceMemberEmail(memberId: string): Promise<string | undefined> {
-  if (!workspaceMembersCache) {
-    const data = await attioJson<{
-      data?: Array<{ id?: { workspace_member_id?: string }; email_address?: string }>;
-    }>("/workspace_members");
-    workspaceMembersCache = {};
-    for (const member of data?.data ?? []) {
-      if (member.id?.workspace_member_id && member.email_address) {
-        workspaceMembersCache[member.id.workspace_member_id] = member.email_address;
-      }
-    }
-  }
-  return workspaceMembersCache[memberId];
+  const members = await getWorkspaceMembersMap();
+  return members[memberId];
+}
+
+async function getWorkspaceMemberIdByEmail(email: string): Promise<string | undefined> {
+  const members = await getWorkspaceMembersMap();
+  const target = email.trim().toLowerCase();
+  return Object.entries(members).find(
+    ([, memberEmail]) => memberEmail.trim().toLowerCase() === target
+  )?.[0];
 }
 
 const MOCK_OWNERS: Record<string, string> = {
@@ -182,4 +195,53 @@ export async function upsertInboundLeadRecords(input: {
     companyId: company?.data?.id?.record_id ?? null,
     personId: person?.data?.id?.record_id ?? null,
   };
+}
+
+export type OwnerAssignmentOutcome =
+  | "assigned"
+  | "already-owned"
+  | "owner-not-found"
+  | "skipped";
+
+/**
+ * Non-clobbering ownership assignment: sets `account_owner` on a company ONLY
+ * when it is currently empty. Prevents a rep covering a call (or a second
+ * inbound booking) from overwriting an existing AE's account ownership.
+ */
+export async function assignCompanyOwnerIfEmpty(
+  companyId: string,
+  organizerEmail: string
+): Promise<OwnerAssignmentOutcome> {
+  if (!process.env.ATTIO_API_KEY) return "skipped";
+
+  const existing = await attioJson<{
+    data?: {
+      values?: { account_owner?: Array<{ referenced_actor_id?: string }> };
+    };
+  }>(`/objects/companies/records/${companyId}`);
+
+  const currentOwner =
+    existing?.data?.values?.account_owner?.[0]?.referenced_actor_id;
+  if (currentOwner) return "already-owned";
+
+  const memberId = await getWorkspaceMemberIdByEmail(organizerEmail);
+  if (!memberId) return "owner-not-found";
+
+  const updated = await attioJson(`/objects/companies/records/${companyId}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      data: {
+        values: {
+          account_owner: [
+            {
+              referenced_actor_type: "workspace-member",
+              referenced_actor_id: memberId,
+            },
+          ],
+        },
+      },
+    }),
+  });
+
+  return updated ? "assigned" : "skipped";
 }

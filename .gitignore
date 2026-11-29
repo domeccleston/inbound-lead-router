@@ -2,6 +2,7 @@ node_modules/
 dist/
 .vercel/
 .trigger/
+.watchdog/
 .env
 .env.local
 .env.*.local

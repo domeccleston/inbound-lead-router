@@ -5,11 +5,13 @@ export interface CalWebhookPayload {
   createdAt?: string;
   payload?: {
     uid?: string;
+    rescheduleUid?: string;
     title?: string;
     startTime?: string;
     endTime?: string;
     organizer?: { email?: string; name?: string };
     attendees?: Array<{ email?: string; name?: string }>;
+    responses?: Record<string, { value?: unknown }>;
     metadata?: Record<string, unknown>;
   };
 }
@@ -17,12 +19,20 @@ export interface CalWebhookPayload {
 export interface NormalizedCalBooking {
   event: "BOOKING_CREATED" | "BOOKING_RESCHEDULED" | "BOOKING_CANCELLED";
   bookingUid: string;
+  /**
+   * Stable meeting identity across reschedules. Cal.com mints a new `uid` on
+   * reschedule and points `rescheduleUid` at the previous booking; keying CRM
+   * writes on `originalBookingUid` prevents duplicate meeting records.
+   */
+  originalBookingUid: string;
   title: string;
   startTime: string;
   organizerEmail: string;
   attendeeEmail: string;
   attendeeName: string | null;
   leadUuid: string | null;
+  /** Optional SDR attribution passed via hidden Cal.com field `?booked-by=...`. */
+  bookedBy: string | null;
 }
 
 const SUPPORTED_EVENTS = new Set([
@@ -84,14 +94,23 @@ export function normalizeCalWebhook(
   }
 
   const rawLeadUuid = p?.metadata?.lead_uuid;
+  const rawBookedBy =
+    p?.responses?.["booked-by"]?.value ?? p?.metadata?.booked_by;
+  const originalBookingUid = p?.rescheduleUid?.trim() || bookingUid;
+
   return {
     event: event as NormalizedCalBooking["event"],
     bookingUid,
+    originalBookingUid,
     title: p?.title ?? "Sales meeting",
     startTime: p?.startTime ?? "",
     organizerEmail,
     attendeeEmail,
     attendeeName: attendee?.name ?? null,
     leadUuid: typeof rawLeadUuid === "string" ? rawLeadUuid : null,
+    bookedBy:
+      typeof rawBookedBy === "string" && rawBookedBy.trim()
+        ? rawBookedBy.trim()
+        : null,
   };
 }

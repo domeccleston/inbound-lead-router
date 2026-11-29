@@ -256,3 +256,75 @@ export async function enrichCompanyRealtime(
   });
   return enriched;
 }
+
+/**
+ * Second-pass async enrichment for background workers (e.g. Parallel `base` tier).
+ * Resolves email-only corporate domains (e.g. `mail-alias.example` -> `acme.example`)
+ * and recovers enterprise leads that missed the fast synchronous browser timeout.
+ */
+export async function enrichCompanyDeep(
+  submittedDomain: string
+): Promise<CompanyEnrichment | null> {
+  const apiKey = process.env.PARALLEL_API_KEY;
+  if (!apiKey) return null;
+
+  const res = await fetch("https://api.parallel.ai/v1/tasks/runs", {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      processor: process.env.DEEP_ENRICHMENT_PROCESSOR ?? "base",
+      input: { domain: submittedDomain },
+      task_spec: {
+        output_schema: {
+          type: "json",
+          json_schema: {
+            type: "object",
+            properties: {
+              company_domain: {
+                type: "string",
+                description:
+                  "Primary website domain of the employer using this email domain (may differ for email-only domains). Return the input domain if no alternative is established.",
+              },
+              name: { type: "string" },
+              employee_count: { type: "integer" },
+              funding_usd: { type: "number" },
+              industry: { type: "string" },
+              country: { type: "string" },
+            },
+          },
+        },
+      },
+    }),
+    signal: AbortSignal.timeout(45_000),
+  });
+  if (!res.ok) return null;
+
+  const body = (await res.json()) as {
+    output?: {
+      content?: {
+        company_domain?: string;
+        name?: string;
+        employee_count?: number;
+        funding_usd?: number;
+        industry?: string;
+        country?: string;
+      };
+    };
+  };
+  const out = body.output?.content;
+  if (!out) return null;
+
+  const canonical = out.company_domain?.trim().toLowerCase() || null;
+  return {
+    name: out.name ?? null,
+    employees: typeof out.employee_count === "number" ? out.employee_count : null,
+    funding: typeof out.funding_usd === "number" ? out.funding_usd : null,
+    industry: out.industry ?? null,
+    country: out.country ?? null,
+    canonicalDomain:
+      canonical && canonical !== submittedDomain.toLowerCase() ? canonical : null,
+  };
+}

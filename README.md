@@ -18,13 +18,16 @@ Contact Form (built-in HTML or Tally/Typeform redirect → GET /r)
    └─ Async dispatch (Trigger.dev) → Upsert CRM + Slack + Cal.com booking webhook
 ```
 
-## Why this design
+## Production lessons encoded here
 
 - **Plain TypeScript over rule DSLs**: Edit `src/config/routing.ts`, run `bun test`, and replay historical CSVs with `bun run backtest`.
 - **Zero database required**: Cal.com team links handle round-robin distribution; your CRM remains the source of truth for existing account owners.
-- **Built-in `?is_test=1` dry-run mode**: Append `?is_test=1` to any `/r` URL (or click *Dry-run JSON* on the built-in form) to inspect the exact routing decision without redirecting or triggering CRM/Slack writes.
+- **Two-speed enrichment + `needsBookingOutreach` recovery**: Fast browser lookups inevitably miss email-only domains and stealth companies. When the async worker ([`trigger/process-lead.ts`](trigger/process-lead.ts)) runs deeper enrichment and discovers a missed lead actually qualified, it flags `needsBookingOutreach` in Slack with the resolved Cal.com link for immediate SDR follow-up.
+- **Non-clobbering owner assignment & reschedule lineage**: [`trigger/process-cal-booking.ts`](trigger/process-cal-booking.ts) keys meetings on `originalBookingUid` (so Cal.com reschedules never create duplicate records), preserves optional `?booked-by=...` SDR attribution, and sets `account_owner` **only if currently empty**.
+- **Built-in `?is_test=1` dry-run mode**: Append `?is_test=1` to any `/r` URL to inspect the exact routing decision without redirecting or triggering CRM/Slack writes.
 - **Explicit `unresolved` tier**: Separates corporate enrichment misses (`unresolved`) from free-mail/small companies (`Tier 3`) so you can measure enrichment coverage in structured logs.
-- **Safe by default**: Non-GET Attio writes and production Slack posts are skipped unless `ENVIRONMENT=production`. Background workers also require both `INBOUND_MODE=live` and `INBOUND_LIVE_ENABLED=true`.
+- **Safe shadow → live cutover**: Non-GET Attio writes and production Slack posts are skipped unless `ENVIRONMENT=production`. Background workers additionally require both `INBOUND_MODE=live` and `INBOUND_LIVE_ENABLED=true`, so you can verify native shadow deliveries in `#shadow-leads` before cutting over.
+- **Independent silent-failure watchdog**: A workflow runner reporting zero failed runs does not prove webhooks are arriving. [`.github/workflows/watchdog.yml`](.github/workflows/watchdog.yml) + [`scripts/channel-watchdog.ts`](scripts/channel-watchdog.ts) runs independently every 15 minutes in GitHub Actions (zero servers/DBs), tracks business-hours active minutes, filters out shadow/test noise, escalates silence exponentially, and posts automatic recovery alerts.
 - **Deterministic lead IDs**: External submission IDs hash to a deterministic UUIDv8 so browser refreshes never create duplicate leads across Trigger, Attio, and Cal.com.
 
 ## 2-minute local quickstart (no API keys required)
@@ -90,6 +93,10 @@ trigger/
   process-cal-booking.ts   # Durable Cal.com booking lifecycle workflow
 scripts/
   backtest-routing.ts      # Historical CSV routing simulator
+  channel-watchdog.ts      # Independent business-hours Slack delivery watchdog
+.github/workflows/
+  ci.yml                   # Typecheck + unit tests + backtest CI
+  watchdog.yml             # 15-minute silent-failure monitor (uses actions/cache)
 ```
 
 ## License

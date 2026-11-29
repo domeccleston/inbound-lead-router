@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { deterministicLeadUuid, extractDomainFromEmail } from "./email";
-import { evaluateLeadRoute } from "./routing";
+import { evaluateLeadRoute, reconcileDeepEnrichment } from "./routing";
 
 describe("email utilities", () => {
   test("extracts normalized domain from email", () => {
@@ -149,5 +149,50 @@ describe("evaluateLeadRoute", () => {
     expect(decision.tier).toBe(1);
     expect(decision.segment).toBe("EMEA SMB");
     expect(decision.showBooking).toBe(true);
+  });
+});
+
+describe("reconcileDeepEnrichment", () => {
+  test("flags needsBookingOutreach when async enrichment recovers an unresolved enterprise lead", () => {
+    const reconciled = reconcileDeepEnrichment({
+      leadUuid: "lead-7",
+      email: "vp@email-only-alias.com",
+      submittedDomain: "email-only-alias.com",
+      browserBookingOffered: false,
+      deepEnrichment: {
+        name: "Global Financial Group",
+        employees: 12_000,
+        funding: null,
+        industry: "Financial Services",
+        country: "US",
+        canonicalDomain: "globalfinancial.com",
+      },
+      accountOwner: null,
+    });
+
+    expect(reconciled.resolvedDomain).toBe("globalfinancial.com");
+    expect(reconciled.decision.qualified).toBe(true);
+    expect(reconciled.decision.segment).toBe("US Enterprise");
+    expect(reconciled.needsBookingOutreach).toBe(true);
+  });
+
+  test("does not flag needsBookingOutreach if browser already offered a booking link", () => {
+    const reconciled = reconcileDeepEnrichment({
+      leadUuid: "lead-8",
+      email: "ada@stripe.com",
+      submittedDomain: "stripe.com",
+      browserBookingOffered: true,
+      deepEnrichment: {
+        name: "Stripe",
+        employees: 8_000,
+        funding: 8_700_000_000,
+        industry: "Fintech",
+        country: "US",
+        canonicalDomain: null,
+      },
+      accountOwner: null,
+    });
+
+    expect(reconciled.needsBookingOutreach).toBe(false);
   });
 });

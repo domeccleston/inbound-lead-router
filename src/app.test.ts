@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createInboundApp } from "./app";
+import { normalizeCalWebhook } from "./integrations/cal";
 
 function createTestApp() {
   const dispatched: Array<{ taskId: string; idempotencyKey: string }> = [];
@@ -117,5 +118,24 @@ describe("HTTP router", () => {
     expect(dispatched.some((d) => d.idempotencyKey === "cal:BOOKING_CREATED:cal_uid_123")).toBe(
       true
     );
+  });
+
+  test("normalizeCalWebhook preserves originalBookingUid across reschedules and extracts booked-by SDR credit", () => {
+    const booking = normalizeCalWebhook({
+      triggerEvent: "BOOKING_RESCHEDULED",
+      payload: {
+        uid: "cal_uid_rescheduled_2",
+        rescheduleUid: "cal_uid_original_1",
+        title: "Acme Demo",
+        startTime: "2026-12-03T16:00:00Z",
+        organizer: { email: "alex@acme.example" },
+        attendees: [{ email: "ada@stripe.com", name: "Ada Lovelace" }],
+        responses: { "booked-by": { value: "sdr-jordan" } },
+      },
+    });
+
+    expect(booking?.bookingUid).toBe("cal_uid_rescheduled_2");
+    expect(booking?.originalBookingUid).toBe("cal_uid_original_1");
+    expect(booking?.bookedBy).toBe("sdr-jordan");
   });
 });
