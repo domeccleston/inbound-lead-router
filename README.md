@@ -3,124 +3,126 @@
 [![CI](https://github.com/domeccleston/inbound-lead-router/actions/workflows/ci.yml/badge.svg)](https://github.com/domeccleston/inbound-lead-router/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A lightweight, fork-and-deploy inbound lead router that cuts enterprise speed-to-lead from days to seconds.
+Route qualified enterprise leads straight from your Contact Sales form to the right rep's **Cal.com** booking link in under a second—using plain TypeScript you own, test, and deploy to Vercel.
 
-Instead of a heavy rule-engine framework or a database-backed routing suite, this template keeps your qualification and territory logic in **one plain TypeScript file** ([`src/config/routing.ts`](src/config/routing.ts)), delegates round-robin to **Cal.com team links**, and optionally fans out deep enrichment recovery, CRM upserts, and booking attribution to **Trigger.dev**.
+No database. No visual workflow builder. One config file ([`src/config/routing.ts`](src/config/routing.ts)).
 
-```mermaid
-flowchart LR
-  subgraph Sync["Sync Fast Path (single HTTP request)"]
-    F["Contact Form / GET /r\n(UUIDv8 dedupe)"] --> D["Domain Gate\n(free/edu skip + canonical redirect)"]
-    D --> E["Company Enrich\n(PDL / Parallel / Mock)"]
-    D --> O["Attio Owner\n(cached lookup)"]
-    E --> R["evaluateLeadRoute()\nsrc/config/routing.ts"]
-    O --> R
-    R -->|Qualified / Owner| CAL["303 → Cal.com\n(Owner or Team RR)"]
-    R -->|Fallback / Support| THX["303 → thanks.html"]
-    R -->|"?is_test=1"| JSON["200 JSON Dry-run"]
-  end
+---
 
-  subgraph Async["Async Side Effects (Trigger.dev — shadow/live gated)"]
-    R -.-> PL["process-lead\n(deep enrich + needsBookingOutreach)"]
-    PL --> CRM["Attio + Slack\n(ENVIRONMENT=production guarded)"]
-    CAL --> WH["POST /api/webhooks/cal\n(HMAC-SHA256)"]
-    WH --> PC["process-cal-booking\n(reschedule lineage + owner if empty)"]
-    PC --> CRM
-  end
-```
-
-## Production lessons encoded here
-
-- **Plain TypeScript over rule DSLs**: Edit [`src/config/routing.ts`](src/config/routing.ts), run `bun test`, and replay historical CSVs with `bun run backtest` before shipping a territory change.
-- **Zero database required**: Cal.com team links handle round-robin distribution; your CRM stays the source of truth for existing account owners.
-- **Two-speed enrichment + `needsBookingOutreach` recovery**: Fast browser lookups inevitably miss email-only domains and stealth companies. When [`trigger/process-lead.ts`](trigger/process-lead.ts) runs deeper async enrichment and discovers a missed lead actually qualified, it flags `needsBookingOutreach: true` in Slack with the resolved Cal.com booking link for immediate SDR follow-up.
-- **Non-clobbering owner assignment & reschedule lineage**: [`trigger/process-cal-booking.ts`](trigger/process-cal-booking.ts) keys meetings on `originalBookingUid` (so Cal.com reschedules never create duplicate records), preserves optional `?booked-by=...` SDR attribution, and sets `account_owner` **only if currently empty**.
-- **Explicit `unresolved` tier**: Separates corporate enrichment misses (`unresolved`) from free-mail and small companies (`Tier 3`) so you can measure enrichment coverage directly from structured decision logs.
-- **Built-in `?is_test=1` dry-run mode**: Append `?is_test=1` to any `/r` URL to inspect the exact routing decision as JSON without redirecting or firing CRM/Slack side effects.
-- **Deterministic lead IDs**: External submission IDs hash to a deterministic UUIDv8 so browser refreshes never create duplicate leads across forms, Trigger.dev, Attio, and Cal.com.
-- **Independent silent-failure watchdog**: A workflow runner showing zero failed runs does not prove leads are arriving. [`.github/workflows/watchdog.yml`](.github/workflows/watchdog.yml) + [`scripts/channel-watchdog.ts`](scripts/channel-watchdog.ts) runs independently in GitHub Actions (zero servers/DBs), tracks business-hours active minutes, filters out shadow/test noise, escalates silence exponentially, and posts automatic recovery alerts.
-
-## 2-minute local quickstart (no API keys required)
+## Try it locally (30 seconds, no API keys)
 
 Requires [Bun](https://bun.sh/) 1.2+.
 
 ```bash
+git clone https://github.com/domeccleston/inbound-lead-router.git
+cd inbound-lead-router
 bun install
-cp .env.example .env
-bun run check        # strict TypeScript check + 18 unit/HTTP tests
-bun run dev          # http://localhost:3000
+bun run dev
 ```
 
-Open <http://localhost:3000> to use the built-in interactive demo. It includes 14 one-click presets covering every outcome—US/EMEA territories, funding-qualified startups, CRM owner stickiness, Tier 2/3 fallbacks, free-mail & academic skips, unresolved enrichment misses, support exclusions, non-US `.org` exclusions, and internal QA overrides—all calling `GET /r?is_test=1` live.
+Open **http://localhost:3000** to try the interactive demo. It includes one-click presets for every routing outcome—US/EMEA territories, existing CRM owner stickiness, funding-qualified startups, free-mail/academic skips, enrichment misses, and support exclusions—using built-in mock data.
 
-*(Note: default redirect URLs in `src/config/routing.ts` point to placeholder `cal.com/team/acme-sales/*` links until you set your real Cal.com URLs in `.env`.)*
-
-Test the redirect endpoint directly (compatible with Tally, Typeform, Webflow, or HubSpot form redirects):
+Or query the redirect endpoint directly in dry-run mode (`?is_test=1` returns JSON without redirecting or firing side effects):
 
 ```bash
 curl -s "http://localhost:3000/r?email=ada@stripe.com&first_name=Ada&is_test=1" | jq .
 ```
 
-## Backtest routing changes before shipping
+---
 
-```bash
-bun run backtest                  # runs against built-in sample leads
-bun run backtest path/to/leads.csv
+## How it works
+
+```mermaid
+flowchart LR
+  Form["Form submit<br/>(Built-in or Tally/Typeform)"] --> Gate["Skip free/edu<br/>+ resolve redirects"]
+  Gate --> Lookup["Parallel lookup<br/>Enrich + CRM Owner"]
+  Lookup --> Rules["src/config/routing.ts"]
+  Rules -->|Qualified| Cal["303 → Cal.com<br/>(Owner or Team Link)"]
+  Rules -->|Not qualified| Thanks["303 → Thank-you page"]
+  Rules -.->|Async| Worker["Trigger.dev (optional)<br/>Deep enrich · CRM · Slack"]
 ```
 
-Expected CSV columns: `email,employees,funding,country,help`.
+1. **Fast redirect path** (`GET /r` or `POST /submit`): Skips enrichment for personal/academic emails, resolves canonical domains, runs real-time company enrichment + existing CRM owner lookup in parallel, and redirects qualified leads straight to Cal.com (pre-filled with name, email, and a deterministic `lead_uuid`).
+2. **Optional async workers** ([`trigger/`](trigger/)): Handles CRM upserts, Slack alerts, Cal.com booking webhooks (`POST /api/webhooks/cal`), and second-pass deep enrichment—automatically flagging missed enterprise buyers in Slack with their booking link if the fast browser lookup missed them.
 
-## Connecting external tools
+---
 
-| Integration | How to enable | What happens if unset |
+## Customize your routing rules
+
+All business logic lives in [`src/config/routing.ts`](src/config/routing.ts):
+
+```ts
+export const QUALIFICATION_CRITERIA = {
+  minEmployees: 100,
+  minFundingUsd: 10_000_000,
+};
+
+export function resolveTerritory(country: string | null, employees: number | null) {
+  const isUS = country?.toUpperCase() === "US";
+  if (isUS) {
+    if ((employees ?? 0) >= 500) return { segment: "US Enterprise", bookingUrl: urls["US Enterprise"] };
+    if ((employees ?? 0) >= 200) return { segment: "US Mid-market", bookingUrl: urls["US Mid-market"] };
+    return { segment: "US SMB", bookingUrl: urls["US SMB"] };
+  }
+  return (employees ?? 0) >= 250
+    ? { segment: "EMEA Enterprise", bookingUrl: urls["EMEA Enterprise"] }
+    : { segment: "EMEA SMB", bookingUrl: urls["EMEA SMB"] };
+}
+```
+
+Edit thresholds, territories, direct rep links (`REP_BOOKING_URLS`), or support/domain exclusions, then verify before deploying:
+
+```bash
+bun run check                       # typecheck + unit & HTTP tests
+bun run backtest path/to/leads.csv  # replay historical leads (email,employees,funding,country,help)
+```
+
+---
+
+## Connect your stack
+
+Copy `.env.example` to `.env` and enable only what you need. Everything degrades gracefully when unset.
+
+| Component | Environment variables | Notes |
 | --- | --- | --- |
-| **Company enrichment** | Set `ENRICHMENT_PROVIDER=pdl` + `PDL_API_KEY` (or `parallel` + `PARALLEL_API_KEY`) | Uses built-in mock fixtures |
-| **Deep async recovery** | Set `PARALLEL_API_KEY` (optional `DEEP_ENRICHMENT_PROCESSOR=base`) | Skips second-pass enrichment |
-| **Attio owner & CRM upsert** | Set `ATTIO_API_KEY` (and `ENVIRONMENT=production` for writes) | Uses mock owner in `mock` mode; skips writes |
-| **Cal.com booking webhook** | Point Cal webhook to `POST /api/webhooks/cal` and set `CAL_WEBHOOK_SECRET` | Returns `503` until configured |
-| **Slack notifications** | Set `SLACK_BOT_TOKEN` + channel IDs (and `ENVIRONMENT=production`) | Logs skipped message locally |
-| **Trigger.dev workers** | Set `TRIGGER_SECRET_KEY` + `TRIGGER_PROJECT_REF`, run `bun run trigger:deploy` | Runs inline Slack fallback only |
-| **Silent-failure watchdog** | Set `WATCHDOG_SLACK_BOT_TOKEN` (`xoxb-*`) + channel vars and uncomment `schedule:` in `watchdog.yml` | No-ops cleanly |
+| **Form** | `FALLBACK_SUCCESS_URL` | Use the built-in form at `/` or redirect Tally/Typeform/Webflow to `GET /r?email=...` |
+| **Booking links** | `US_ENTERPRISE_BOOKING_URL`, etc. | Cal.com team links handle round-robin; set direct rep links in `src/config/routing.ts` |
+| **Enrichment** | `ENRICHMENT_PROVIDER` (`pdl` \| `parallel` \| `mock`), `PDL_API_KEY`, `PARALLEL_API_KEY` | Defaults to `mock` locally; `PARALLEL_API_KEY` also enables async deep-enrichment recovery |
+| **CRM (Attio)** | `ATTIO_API_KEY` | Looks up existing `account_owner`, upserts company/person, assigns owner on booking only if empty |
+| **Cal.com webhook** | `CAL_WEBHOOK_SECRET`, `CAL_WEBHOOK_SECRETS` | Point Cal.com webhooks to `POST /api/webhooks/cal` (HMAC-SHA256 verified, reschedule-safe) |
+| **Slack** | `SLACK_BOT_TOKEN`, `SLACK_LEADS_CHANNEL_ID`, `SLACK_MEETINGS_CHANNEL_ID` | Lead, missed-booking recovery, and meeting alerts |
+| **Background jobs** | `TRIGGER_SECRET_KEY`, `TRIGGER_PROJECT_REF` | Optional durable execution via `bun run trigger:deploy` |
 
-## Deploying safely (Shadow → Live cutover)
+---
 
-[`api/index.ts`](api/index.ts) and [`vercel.json`](vercel.json) are preconfigured for Vercel Functions:
+## Deploy safely to Vercel
+
+[`api/index.ts`](api/index.ts) and [`vercel.json`](vercel.json) work with Vercel out of the box:
 
 ```bash
 vercel deploy
 ```
 
-Recommended rollout sequence:
+**Built-in safety guards** prevent preview deployments and local runs from touching production data:
 
-1. **Preview / staging**: Keep `ENVIRONMENT=staging`, `INBOUND_MODE=shadow`, and `INBOUND_LIVE_ENABLED=false`. Non-GET CRM writes are suppressed and alerts route only to `SLACK_SHADOW_*` channels.
-2. **Verify native deliveries**: Submit real test leads and Cal.com bookings; inspect structured `inbound_routing_decision` logs and shadow Slack output.
-3. **Cut over to live**: Set `ENVIRONMENT=production`, `INBOUND_MODE=live`, and `INBOUND_LIVE_ENABLED=true` on Production only.
-4. **Enable the independent watchdog**: Uncomment the cron schedule in [`.github/workflows/watchdog.yml`](.github/workflows/watchdog.yml) and configure `WATCHDOG_SLACK_BOT_TOKEN` so silent upstream failures alert within one business window.
+- **CRM & Slack writes** are skipped unless `ENVIRONMENT=production`.
+- **Background workers** default to `shadow` mode (read-only + alerts sent to `SLACK_SHADOW_*` channels) until both `INBOUND_MODE=live` and `INBOUND_LIVE_ENABLED=true` are set.
+- **Silent-failure monitoring** (optional): uncomment the schedule in [`.github/workflows/watchdog.yml`](.github/workflows/watchdog.yml) and set `WATCHDOG_SLACK_BOT_TOKEN` to get business-hours alerts if production lead or meeting notifications ever stop arriving.
 
-## Repository layout
+---
+
+## Project structure
 
 ```text
-api/
-  index.ts                 # Vercel Functions entrypoint (hono/vercel)
-public/
-  index.html               # Minimal interactive demo (14 presets + live inspector)
-  thanks.html              # Fallback thank-you page
 src/
-  config/routing.ts        # Qualification thresholds, territories, rep booking URLs
-  domain/email.ts          # Domain extraction, free/academic filters, deterministic UUIDv8
-  domain/qualification.ts  # Tier assignment (1/2/3/unresolved), booking & CRM eligibility
-  domain/routing.ts        # Pure routing evaluator, deep recovery, structured logger
-  integrations/            # Enrichment (fast + deep), Attio, Cal.com HMAC, Slack, Trigger.dev
-  app.ts                   # Hono routes (/, /r, /submit, /api/webhooks/cal, /health)
-trigger/
-  process-lead.ts          # Durable post-submit workflow + needsBookingOutreach recovery
-  process-cal-booking.ts   # Durable Cal.com booking lifecycle + non-clobbering owner assign
-scripts/
-  backtest-routing.ts      # Historical CSV routing simulator
-  channel-watchdog.ts      # Independent business-hours Slack delivery watchdog
-.github/workflows/
-  ci.yml                   # Typecheck + unit tests + backtest CI
-  watchdog.yml             # 15-minute silent-failure monitor (uses actions/cache)
+  config/routing.ts          # Territories, thresholds, rep booking links, exclusions
+  domain/                    # Pure qualification, tiering (1/2/3/unresolved), routing, UUIDv8 dedupe
+  integrations/              # Enrichment, Attio, Cal.com HMAC, Slack, Trigger.dev
+  app.ts                     # Hono routes (/, /r, /submit, /api/webhooks/cal, /health)
+api/index.ts                 # Vercel Functions adapter
+public/                      # Interactive demo UI + fallback thank-you page
+trigger/                     # Optional Trigger.dev tasks (lead processing + Cal.com bookings)
+scripts/                     # CSV routing backtester + GitHub Actions Slack watchdog
 ```
 
 ## License
