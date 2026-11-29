@@ -77,14 +77,28 @@ async function getWorkspaceMemberEmail(memberId: string): Promise<string | undef
   return workspaceMembersCache[memberId];
 }
 
+const MOCK_OWNERS: Record<string, string> = {
+  "acme-customer.com": "alex@acme.example",
+};
+
 /**
  * Checks if a company domain already has an `account_owner` in Attio.
  * Returns the owner's direct Cal.com booking URL when mapped in `REP_BOOKING_URLS`.
+ *
+ * When `ATTIO_API_KEY` is unset and `ENRICHMENT_PROVIDER=mock`, falls back to
+ * `MOCK_OWNERS` so the local demo can exercise existing-owner stickiness.
  */
 export async function lookupCompanyAccountOwner(
   domain: string
 ): Promise<AccountOwner | null> {
-  if (!process.env.ATTIO_API_KEY) return null;
+  if (!process.env.ATTIO_API_KEY) {
+    if ((process.env.ENRICHMENT_PROVIDER ?? "mock").toLowerCase() === "mock") {
+      const mockEmail = MOCK_OWNERS[domain.trim().toLowerCase()];
+      const bookingUrl = mockEmail ? REP_BOOKING_URLS[mockEmail] : undefined;
+      return mockEmail && bookingUrl ? { email: mockEmail, bookingUrl } : null;
+    }
+    return null;
+  }
 
   try {
     const data = await attioJson<{

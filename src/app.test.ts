@@ -49,6 +49,42 @@ describe("HTTP router", () => {
     expect(res.headers.get("location")).toContain("thanks.html");
   });
 
+  test("GET /r?is_test=1 exercises mock CRM owner override, unresolved miss, academic, and internal QA", async () => {
+    const app = createInboundApp({
+      dispatchTask: async () => ({ queued: false, runId: null }),
+      postSlack: async () => "skipped",
+    });
+
+    const ownerRes = await app.request("/r?email=pat@acme-customer.com&is_test=1");
+    const ownerBody = (await ownerRes.json()) as {
+      decision: { accountOwnerEmail: string | null; bookingUrl: string; showBooking: boolean };
+    };
+    expect(ownerBody.decision.accountOwnerEmail).toBe("alex@acme.example");
+    expect(ownerBody.decision.bookingUrl).toBe("https://cal.com/team/acme-sales/alex");
+    expect(ownerBody.decision.showBooking).toBe(true);
+
+    const missRes = await app.request("/r?email=chris@stealth-corp.io&is_test=1");
+    const missBody = (await missRes.json()) as {
+      decision: { tier: string | number; showBooking: boolean };
+    };
+    expect(missBody.decision.tier).toBe("unresolved");
+    expect(missBody.decision.showBooking).toBe(false);
+
+    const eduRes = await app.request("/r?email=smith@stanford.edu&is_test=1");
+    const eduBody = (await eduRes.json()) as {
+      decision: { enrichmentRan: boolean; tier: number; showBooking: boolean };
+    };
+    expect(eduBody.decision.enrichmentRan).toBe(false);
+    expect(eduBody.decision.tier).toBe(3);
+    expect(eduBody.decision.showBooking).toBe(false);
+
+    const qaRes = await app.request("/r?email=dom@acme.example&is_test=1");
+    const qaBody = (await qaRes.json()) as {
+      decision: { showBooking: boolean };
+    };
+    expect(qaBody.decision.showBooking).toBe(true);
+  });
+
   test("POST /api/webhooks/cal verifies HMAC signature and queues booking task", async () => {
     process.env.CAL_WEBHOOK_SECRET = "test-cal-secret";
     const { app, dispatched } = createTestApp();

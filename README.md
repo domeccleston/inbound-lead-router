@@ -38,7 +38,7 @@ bun run check        # typecheck + unit & HTTP tests
 bun run dev          # http://localhost:3000
 ```
 
-Open <http://localhost:3000> and submit `ada@stripe.com` (routes to `US Enterprise`), `ops@monzo.com` (`EMEA Enterprise`), or `test@gmail.com` (fallback thank-you page).
+Open <http://localhost:3000> to use the built-in interactive demo. It includes one-click presets for every routing outcome—US/EMEA territories, funding-qualified startups, existing CRM account-owner stickiness, Tier 2/3 fallbacks, free-mail & academic skips, unresolved enrichment misses, support exclusions, and internal QA overrides—calling `GET /r?is_test=1` live alongside the option to follow the real `303` redirect.
 
 Or test the redirect endpoint directly (compatible with Tally / Typeform / Webflow redirects):
 
