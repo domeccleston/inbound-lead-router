@@ -3,11 +3,19 @@ import { isFreeEmailDomain, isUniversityDomain } from "../domain/email";
 import type { CompanyEnrichment } from "../domain/qualification";
 import type { AccountOwner } from "../domain/routing";
 import type { NormalizedCalBooking } from "./cal";
-import type { FetchLike } from "./enrichment";
+import { abortableSleep, type FetchLike } from "./enrichment";
 
 const ATTIO_API_BASE = "https://api.attio.com/v2";
 const MAX_RETRIES = 4;
+const NOTES_PAGE_LIMIT = 50;
+const NOTES_MAX_PAGES = 10;
 const WORKSPACE_MEMBERS_TTL_MS = 15 * 60 * 1000;
+
+/**
+ * Expected Attio workspace-member attribute slug on the `companies` object.
+ * Change this constant if your Attio workspace uses a different attribute slug.
+ */
+export const ACCOUNT_OWNER_ATTRIBUTE_SLUG = "account_owner";
 
 let workspaceMembersCache: {
   members: Record<string, string>;
@@ -27,7 +35,8 @@ export function isNonCompanyEmailDomain(domain: string): boolean {
 }
 
 async function getWorkspaceMembersMap(
-  fetchFn: FetchLike = fetch
+  fetchFn: FetchLike = fetch,
+  signal?: AbortSignal
 ): Promise<Record<string, string>> {
   if (workspaceMembersCache && workspaceMembersCache.expiresAt > Date.now()) {
     return workspaceMembersCache.members;
@@ -35,7 +44,7 @@ async function getWorkspaceMembersMap(
 
   const data = await attioJson<{
     data?: Array<{ id?: { workspace_member_id?: string }; email_address?: string }>;
-  }>("/workspace_members", {}, fetchFn);
+  }>("/workspace_members", { signal }, fetchFn);
 
   const members: Record<string, string> = {};
   for (const member of data?.data ?? []) {
@@ -61,6 +70,9 @@ async function attioFetch(
 
   const url = path.startsWith("http") ? path : `${ATTIO_API_BASE}${path}`;
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+    if (init.signal?.aborted) {
+      throw init.signal.reason ?? new Error("Aborted");
+    }
     const res = await fetchFn(url, {
       ...init,
       headers: {
@@ -70,12 +82,14 @@ async function attioFetch(
       },
     });
     if (res.status !== 429 && res.status < 500) return res;
+    if (attempt === MAX_RETRIES) break;
+
     const retryAfter = Number.parseFloat(res.headers.get("Retry-After") ?? "");
     const delayMs =
       Number.isFinite(retryAfter) && retryAfter > 0
         ? retryAfter * 1000
         : 500 * 2 ** (attempt - 1);
-    await new Promise((r) => setTimeout(r, delayMs));
+    await abortableSleep(delayMs, init.signal ?? undefined);
   }
   throw new Error(`Attio exceeded ${MAX_RETRIES} retries for ${path}`);
 }
@@ -112,9 +126,10 @@ export async function attioJson<T>(
 
 async function getWorkspaceMemberEmail(
   memberId: string,
-  fetchFn: FetchLike = fetch
+  fetchFn: FetchLike = fetch,
+  signal?: AbortSignal
 ): Promise<string | undefined> {
-  const members = await getWorkspaceMembersMap(fetchFn);
+  const members = await getWorkspaceMembersMap(fetchFn, signal);
   return members[memberId];
 }
 
@@ -142,7 +157,8 @@ const MOCK_OWNERS: Record<string, string> = {
  */
 export async function lookupCompanyAccountOwner(
   domain: string,
-  fetchFn: FetchLike = fetch
+  fetchFn: FetchLike = fetch,
+  signal?: AbortSignal
 ): Promise<AccountOwner | null> {
   if (isNonCompanyEmailDomain(domain)) return null;
 
@@ -158,27 +174,31 @@ export async function lookupCompanyAccountOwner(
   try {
     const data = await attioJson<{
       data?: Array<{
-        values?: { account_owner?: Array<{ referenced_actor_id?: string }> };
+        values?: Record<string, Array<{ referenced_actor_id?: string }>>;
       }>;
     }>(
       "/objects/companies/records/query",
       {
         method: "POST",
         body: JSON.stringify({ filter: { domains: domain } }),
+        signal,
       },
       fetchFn
     );
 
-    const memberId = data?.data?.[0]?.values?.account_owner?.[0]?.referenced_actor_id;
+    const memberId =
+      data?.data?.[0]?.values?.[ACCOUNT_OWNER_ATTRIBUTE_SLUG]?.[0]?.referenced_actor_id;
     if (!memberId) return null;
 
-    const email = await getWorkspaceMemberEmail(memberId, fetchFn);
+    const email = await getWorkspaceMemberEmail(memberId, fetchFn, signal);
     if (!email) return null;
 
     const bookingUrl = REP_BOOKING_URLS[email.toLowerCase()];
     return bookingUrl ? { email, bookingUrl } : null;
   } catch (err) {
-    console.error("[attio] account owner lookup failed:", err);
+    if (!signal?.aborted) {
+      console.error("[attio] account owner lookup failed:", err);
+    }
     return null;
   }
 }
@@ -189,15 +209,46 @@ interface AttioNote {
   content_plaintext?: string;
 }
 
+function normalizeNoteText(text: string | undefined): string {
+  return (text ?? "").replace(/\r\n/g, "\n").trim();
+}
+
+async function listNotes(
+  parentObject: "people" | "companies",
+  parentRecordId: string,
+  fetchFn: FetchLike = fetch
+): Promise<AttioNote[]> {
+  const all: AttioNote[] = [];
+  for (let page = 0; page < NOTES_MAX_PAGES; page++) {
+    const query = new URLSearchParams({
+      parent_object: parentObject,
+      parent_record_id: parentRecordId,
+      limit: String(NOTES_PAGE_LIMIT),
+      offset: String(page * NOTES_PAGE_LIMIT),
+    });
+    const res = await attioJson<{ data?: AttioNote[] }>(
+      `/notes?${query.toString()}`,
+      { method: "GET" },
+      fetchFn
+    );
+    const batch = res?.data ?? [];
+    all.push(...batch);
+    if (batch.length < NOTES_PAGE_LIMIT) break;
+  }
+  return all;
+}
+
 /**
- * Idempotently upserts an Attio Note keyed by a stable `[tag:id]` marker in the
- * note title. Uses standard `/notes` endpoints so no custom CRM attributes are
- * required out of the box.
+ * Idempotently upserts an Attio Note keyed by a stable `[tag:id]` marker.
+ * Uses `format: "plaintext"` so `content_plaintext` comparisons are exact,
+ * paginates `/notes`, and creates the replacement note BEFORE deleting the old
+ * one so a transient POST failure never loses existing history.
  */
 async function upsertTaggedNote(
   input: {
     parentObject: "people" | "companies";
     parentRecordId: string;
+    existingNote?: AttioNote | null;
     keyTag: string;
     title: string;
     content: string;
@@ -208,35 +259,23 @@ async function upsertTaggedNote(
     return { noteId: null, action: "skipped" };
   }
 
-  const query = new URLSearchParams({
-    parent_object: input.parentObject,
-    parent_record_id: input.parentRecordId,
-    limit: "50",
-  });
-  const list = await attioJson<{ data?: AttioNote[] }>(
-    `/notes?${query.toString()}`,
-    { method: "GET" },
-    fetchFn
-  );
-
-  const existing = (list?.data ?? []).find((n) =>
-    (n.title ?? "").includes(input.keyTag)
-  );
+  let existing: AttioNote | null | undefined = input.existingNote;
+  if (existing === undefined) {
+    const notes = await listNotes(input.parentObject, input.parentRecordId, fetchFn);
+    existing = notes.find((n) => (n.title ?? "").includes(input.keyTag)) ?? null;
+  }
   const existingId = existing?.id?.note_id ?? null;
 
   if (
     existing &&
     existingId &&
     existing.title === input.title &&
-    (existing.content_plaintext ?? "").trim() === input.content.trim()
+    normalizeNoteText(existing.content_plaintext) === normalizeNoteText(input.content)
   ) {
     return { noteId: existingId, action: "unchanged" };
   }
 
-  if (existingId) {
-    await attioJson(`/notes/${existingId}`, { method: "DELETE" }, fetchFn);
-  }
-
+  // Create before delete so a failed POST never deletes the existing note.
   const created = await attioJson<{ data?: { id?: { note_id?: string } } }>(
     "/notes",
     {
@@ -246,7 +285,7 @@ async function upsertTaggedNote(
           parent_object: input.parentObject,
           parent_record_id: input.parentRecordId,
           title: input.title,
-          format: "markdown",
+          format: "plaintext",
           content: input.content,
         },
       }),
@@ -254,8 +293,17 @@ async function upsertTaggedNote(
     fetchFn
   );
 
+  const newNoteId = created?.data?.id?.note_id ?? null;
+  if (existingId && newNoteId) {
+    try {
+      await attioJson(`/notes/${existingId}`, { method: "DELETE" }, fetchFn);
+    } catch (err) {
+      console.warn(`[attio] created note ${newNoteId} but failed to delete old note ${existingId}:`, err);
+    }
+  }
+
   return {
-    noteId: created?.data?.id?.note_id ?? null,
+    noteId: newNoteId,
     action: existingId ? "updated" : "created",
   };
 }
@@ -283,22 +331,56 @@ export async function upsertInboundLeadRecords(
   // Never create Company records for personal/academic email domains (e.g. gmail.com).
   let companyId: string | null = null;
   if (!isNonCompanyEmailDomain(input.domain)) {
-    const company = await attioJson<{ data?: { id?: { record_id?: string } } }>(
-      "/objects/companies/records?matching_attribute=domains",
+    const existingQuery = await attioJson<{
+      data?: Array<{
+        id?: { record_id?: string };
+        values?: { name?: Array<{ value?: string }> };
+      }>;
+    }>(
+      "/objects/companies/records/query",
       {
-        method: "PUT",
-        body: JSON.stringify({
-          data: {
-            values: {
-              domains: [{ domain: input.domain }],
-              ...(input.companyName ? { name: [{ value: input.companyName }] } : {}),
-            },
-          },
-        }),
+        method: "POST",
+        body: JSON.stringify({ filter: { domains: input.domain } }),
       },
       fetchFn
     );
-    companyId = company?.data?.id?.record_id ?? null;
+    const existingCompany = existingQuery?.data?.[0];
+    const existingCompanyId = existingCompany?.id?.record_id ?? null;
+
+    if (existingCompanyId) {
+      companyId = existingCompanyId;
+      const existingName = existingCompany?.values?.name?.[0]?.value?.trim();
+      // Only fill `name` when empty so curated CRM company names are never clobbered.
+      if (!existingName && input.companyName) {
+        await attioJson(
+          `/objects/companies/records/${existingCompanyId}`,
+          {
+            method: "PATCH",
+            body: JSON.stringify({
+              data: { values: { name: [{ value: input.companyName }] } },
+            }),
+          },
+          fetchFn
+        );
+      }
+    } else {
+      const company = await attioJson<{ data?: { id?: { record_id?: string } } }>(
+        "/objects/companies/records?matching_attribute=domains",
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            data: {
+              values: {
+                domains: [{ domain: input.domain }],
+                ...(input.companyName ? { name: [{ value: input.companyName }] } : {}),
+              },
+            },
+          }),
+        },
+        fetchFn
+      );
+      companyId = company?.data?.id?.record_id ?? null;
+    }
   }
 
   const person = await attioJson<{ data?: { id?: { record_id?: string } } }>(
@@ -379,10 +461,39 @@ export async function upsertInboundLeadRecords(
   return { companyId, personId, noteId };
 }
 
+function findMatchingCalNote(
+  notes: AttioNote[],
+  booking: NormalizedCalBooking
+): AttioNote | undefined {
+  const directTag = `[cal:${booking.originalBookingUid}]`;
+  const direct = notes.find((n) => (n.title ?? "").includes(directTag));
+  if (direct) return direct;
+
+  // Fallback for chained reschedules (A -> B -> C where rescheduleUid = B)
+  // and post-reschedule cancellations (cancel B/C where rescheduleUid is omitted).
+  const calNotes = notes.filter((n) => (n.title ?? "").includes("[cal:"));
+  const byCurrentUid = calNotes.find((n) => {
+    const body = n.content_plaintext ?? "";
+    return (
+      body.includes(`Current Booking UID: ${booking.originalBookingUid}`) ||
+      body.includes(`Current Booking UID: ${booking.bookingUid}`)
+    );
+  });
+  if (byCurrentUid) return byCurrentUid;
+
+  if (booking.leadUuid) {
+    return calNotes.find((n) =>
+      (n.content_plaintext ?? "").includes(`Lead UUID: ${booking.leadUuid}`)
+    );
+  }
+  return undefined;
+}
+
 /**
  * Idempotently records/updates a Cal.com booking in Attio keyed by
- * `originalBookingUid` so reschedules and cancellations update the same
- * meeting entry rather than creating duplicates.
+ * `originalBookingUid` (with `Current Booking UID` / `leadUuid` fallbacks so
+ * multi-reschedule chains A -> B -> C and post-reschedule cancellations update
+ * the same meeting note).
  */
 export async function upsertCalBookingRecord(
   input: {
@@ -392,8 +503,19 @@ export async function upsertCalBookingRecord(
   },
   fetchFn: FetchLike = fetch
 ): Promise<{ noteId: string | null; action: "created" | "updated" | "unchanged" | "skipped" }> {
+  if (!process.env.ATTIO_API_KEY || process.env.ENVIRONMENT !== "production") {
+    return { noteId: null, action: "skipped" };
+  }
+
+  const notes = await listNotes(input.parentObject, input.parentRecordId, fetchFn);
+  const existing = findMatchingCalNote(notes, input.booking);
+
+  // Preserve the root booking UID across chained reschedules / cancellations.
+  const existingTagMatch = existing?.title?.match(/\[cal:([^\]]+)\]/);
+  const rootBookingUid = existingTagMatch?.[1] ?? input.booking.originalBookingUid;
+
   const status = input.booking.event.replace("BOOKING_", "").toLowerCase();
-  const keyTag = `[cal:${input.booking.originalBookingUid}]`;
+  const keyTag = `[cal:${rootBookingUid}]`;
   const content = [
     `- Status: ${status}`,
     `- Event: ${input.booking.event}`,
@@ -401,7 +523,7 @@ export async function upsertCalBookingRecord(
     `- Host: ${input.booking.organizerEmail}`,
     `- Attendee: ${input.booking.attendeeName ? `${input.booking.attendeeName} (${input.booking.attendeeEmail})` : input.booking.attendeeEmail}`,
     input.booking.startTime ? `- Start: ${input.booking.startTime}` : null,
-    `- Original Booking UID: ${input.booking.originalBookingUid}`,
+    `- Original Booking UID: ${rootBookingUid}`,
     `- Current Booking UID: ${input.booking.bookingUid}`,
     input.booking.leadUuid ? `- Lead UUID: ${input.booking.leadUuid}` : null,
     input.booking.bookedBy
@@ -415,6 +537,7 @@ export async function upsertCalBookingRecord(
     {
       parentObject: input.parentObject,
       parentRecordId: input.parentRecordId,
+      existingNote: existing ?? null,
       keyTag,
       title: `Cal.com Meeting (${status}) — ${input.booking.title} ${keyTag}`,
       content,
@@ -446,12 +569,12 @@ export async function assignCompanyOwnerIfEmpty(
 
   const existing = await attioJson<{
     data?: {
-      values?: { account_owner?: Array<{ referenced_actor_id?: string }> };
+      values?: Record<string, Array<{ referenced_actor_id?: string }>>;
     };
   }>(`/objects/companies/records/${companyId}`, {}, fetchFn);
 
   const currentOwner =
-    existing?.data?.values?.account_owner?.[0]?.referenced_actor_id;
+    existing?.data?.values?.[ACCOUNT_OWNER_ATTRIBUTE_SLUG]?.[0]?.referenced_actor_id;
   if (currentOwner) return "already-owned";
 
   const memberId = await getWorkspaceMemberIdByEmail(organizerEmail, fetchFn);
@@ -464,7 +587,7 @@ export async function assignCompanyOwnerIfEmpty(
       body: JSON.stringify({
         data: {
           values: {
-            account_owner: [
+            [ACCOUNT_OWNER_ATTRIBUTE_SLUG]: [
               {
                 referenced_actor_type: "workspace-member",
                 referenced_actor_id: memberId,

@@ -74,10 +74,6 @@ export async function handleProcessCalBooking(
     };
   }
 
-  if (process.env.INBOUND_LIVE_ENABLED !== "true") {
-    throw new Error("Refusing live execution: INBOUND_LIVE_ENABLED is not 'true'");
-  }
-
   const records = await deps.upsertInboundLeadRecords({
     leadUuid: booking.leadUuid ?? booking.originalBookingUid,
     email: booking.attendeeEmail,

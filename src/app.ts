@@ -1,6 +1,4 @@
 import { timingSafeEqual } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { Hono, type Context } from "hono";
 import {
   deterministicLeadUuid,
@@ -16,6 +14,7 @@ import {
 import type { CompanyEnrichment } from "./domain/qualification";
 import { lookupCompanyAccountOwner } from "./integrations/attio";
 import {
+  buildCalBookingUrl,
   getCalSigningSecrets,
   isValidCalSignature,
   normalizeCalWebhook,
@@ -30,20 +29,34 @@ import {
   dispatchBackgroundTask,
   resolveInboundMode,
 } from "./integrations/trigger";
+import { DEMO_HTML } from "./views/index";
+import { THANKS_HTML } from "./views/thanks";
 
 export interface RouterDeps {
-  enrichCompany: (domain: string) => Promise<CompanyEnrichment>;
-  lookupAccountOwner: (domain: string) => Promise<AccountOwner | null>;
+  enrichCompany: (domain: string, signal?: AbortSignal) => Promise<CompanyEnrichment>;
+  lookupAccountOwner: (domain: string, signal?: AbortSignal) => Promise<AccountOwner | null>;
   dispatchTask: typeof dispatchBackgroundTask;
   postSlack: typeof postSlackMessage;
   syncBudgetMs?: number;
+  waitUntil?: (promise: Promise<unknown>) => void;
 }
 
 const DEFAULT_SYNC_BUDGET_MS = 2_500;
 
+/** Non-PII query params allowed on fallback thank-you redirect URLs. */
+const SAFE_FALLBACK_PARAMS = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "ref",
+]);
+
 const DEFAULT_DEPS: RouterDeps = {
-  enrichCompany: enrichCompanyRealtime,
-  lookupAccountOwner: lookupCompanyAccountOwner,
+  enrichCompany: (domain, signal) => enrichCompanyRealtime(domain, { signal }),
+  lookupAccountOwner: (domain, signal) =>
+    lookupCompanyAccountOwner(domain, fetch, signal),
   dispatchTask: dispatchBackgroundTask,
   postSlack: postSlackMessage,
 };
@@ -56,23 +69,34 @@ function getSyncBudgetMs(override?: number): number {
   return Number.isFinite(envVal) && envVal > 0 ? envVal : DEFAULT_SYNC_BUDGET_MS;
 }
 
-async function withTimeout<T>(
-  promise: Promise<T>,
+/**
+ * Runs an async lookup with an `AbortController` deadline so slow enrichment or
+ * CRM retry loops are actively aborted once the sync budget expires.
+ */
+async function withAbortTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
   timeoutMs: number,
   fallback: T
 ): Promise<{ value: T; timedOut: boolean }> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("sync_budget_exceeded"));
+  }, timeoutMs);
+
   try {
-    return await Promise.race([
-      promise
-        .then((value) => ({ value, timedOut: false }))
-        .catch(() => ({ value: fallback, timedOut: false })),
-      new Promise<{ value: T; timedOut: boolean }>((resolve) => {
-        timer = setTimeout(() => resolve({ value: fallback, timedOut: true }), timeoutMs);
+    const value = await Promise.race([
+      fn(controller.signal).catch(() => fallback),
+      new Promise<T>((resolve) => {
+        controller.signal.addEventListener("abort", () => resolve(fallback), {
+          once: true,
+        });
       }),
     ]);
+    return { value, timedOut };
   } finally {
-    if (timer !== undefined) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
@@ -109,8 +133,23 @@ function appendQueryParams(baseUrl: string, params: URLSearchParams): string {
   return `${baseUrl}${baseUrl.includes("?") ? "&" : "?"}${qs}`;
 }
 
-function readPublicFile(filename: string): string {
-  return readFileSync(join(process.cwd(), "public", filename), "utf8");
+function scheduleBackground(
+  c: Context,
+  promise: Promise<unknown>,
+  waitUntilOverride?: (promise: Promise<unknown>) => void
+): void {
+  const safe = promise.catch((err) => {
+    console.error("[inbound] background side effect failed:", err);
+  });
+  if (waitUntilOverride) {
+    waitUntilOverride(safe);
+    return;
+  }
+  try {
+    c.executionCtx.waitUntil(safe);
+  } catch {
+    // Non-edge runtimes (e.g. Bun local server) have no ExecutionContext.
+  }
 }
 
 export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
@@ -123,36 +162,35 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
     if (!isTestAccessAllowed(c)) {
       return c.text("Not found", 404);
     }
-    return c.html(readPublicFile("index.html"));
+    return c.html(DEMO_HTML);
   });
 
-  app.get("/thanks.html", (c) => c.html(readPublicFile("thanks.html")));
+  app.get("/thanks.html", (c) => c.html(THANKS_HTML));
 
   async function handleInboundSubmission(
-    fields: Record<string, string>,
-    ipCountry: string | null,
-    testAccessAllowed: boolean
+    c: Context,
+    fields: Record<string, string>
   ) {
     const startTime = performance.now();
+    const ipCountry = c.req.header("x-vercel-ip-country") ?? null;
+    const testAccessAllowed = isTestAccessAllowed(c, fields.test_token);
     const fallbackBase =
       process.env.FALLBACK_SUCCESS_URL || "/thanks.html";
 
     const isTest = fields.is_test === "1" || fields.is_test === "true";
     if (isTest && !testAccessAllowed) {
-      return {
-        isTest: true,
-        status: 403 as const,
-        redirectUrl: fallbackBase,
-        body: { error: "test_mode_forbidden" },
-      };
+      return c.json({ error: "test_mode_forbidden" }, 403);
     }
 
     const email = (fields.email ?? "").trim();
     const leadUuid = deterministicLeadUuid("form", fields.id ?? fields.submission_id);
 
+    // Only forward non-PII attribution parameters to the fallback URL.
     const forwardParams = new URLSearchParams();
     for (const [k, v] of Object.entries(fields)) {
-      if (v && k !== "is_test" && k !== "test_token") forwardParams.set(k, v);
+      if (v && SAFE_FALLBACK_PARAMS.has(k.toLowerCase())) {
+        forwardParams.set(k, v);
+      }
     }
     forwardParams.set("lead_uuid", leadUuid);
 
@@ -160,12 +198,10 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
     const domain = extractDomainFromEmail(email);
 
     if (!email || !domain) {
-      return {
-        isTest,
-        status: 303 as const,
-        redirectUrl: fallbackUrl,
-        body: { error: "invalid_or_missing_email", wouldRedirectTo: fallbackUrl },
-      };
+      if (isTest) {
+        return c.json({ error: "invalid_or_missing_email", wouldRedirectTo: fallbackUrl });
+      }
+      return c.redirect(fallbackUrl, 303);
     }
 
     const skipEnrichment =
@@ -179,8 +215,16 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
 
     if (!skipEnrichment) {
       const [enrichRes, ownerRes] = await Promise.all([
-        withTimeout(deps.enrichCompany(domain), budgetMs, { ...EMPTY_ENRICHMENT }),
-        withTimeout(deps.lookupAccountOwner(domain), budgetMs, null),
+        withAbortTimeout(
+          (signal) => deps.enrichCompany(domain, signal),
+          budgetMs,
+          { ...EMPTY_ENRICHMENT }
+        ),
+        withAbortTimeout(
+          (signal) => deps.lookupAccountOwner(domain, signal),
+          budgetMs,
+          null
+        ),
       ]);
       enrichment = enrichRes.value;
       accountOwner = ownerRes.value;
@@ -192,8 +236,8 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
     let resolvedOwner = accountOwner;
     if (!resolvedOwner && enrichment.canonicalDomain) {
       const remainingMs = Math.max(200, budgetMs - (performance.now() - startTime));
-      const canonicalOwnerRes = await withTimeout(
-        deps.lookupAccountOwner(enrichment.canonicalDomain),
+      const canonicalOwnerRes = await withAbortTimeout(
+        (signal) => deps.lookupAccountOwner(enrichment.canonicalDomain!, signal),
         remainingMs,
         null
       );
@@ -212,50 +256,53 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
       ipCountry,
     });
 
-    // Pass prospect info + lead_uuid into Cal.com prefill params
-    const calParams = new URLSearchParams();
-    const fullName = [fields.first_name, fields.last_name]
-      .filter(Boolean)
-      .join(" ")
-      .trim();
-    if (fullName) calParams.set("name", fullName);
-    calParams.set("email", email);
-    calParams.set("metadata[lead_uuid]", leadUuid);
-
     const finalUrl = decision.showBooking
-      ? appendQueryParams(decision.bookingUrl, calParams)
+      ? buildCalBookingUrl(decision.bookingUrl, {
+          firstName: fields.first_name,
+          lastName: fields.last_name,
+          email,
+          leadUuid,
+        })
       : fallbackUrl;
 
     const durationMs = performance.now() - startTime;
     logRoutingDecision(decision, { durationMs, isTest, timedOut });
 
-    // Side effects run asynchronously and never run in `?is_test=1` dry-run mode.
-    let backgroundDispatch: { queued: boolean; runId: string | null } = {
-      queued: false,
-      runId: null,
-    };
-
-    if (!isTest && decision.sendToCrm) {
-      backgroundDispatch = await deps.dispatchTask(
-        "process-inbound-lead",
-        {
+    if (isTest) {
+      return c.json({
+        decision,
+        enrichment,
+        wouldRedirectTo: finalUrl,
+        meta: {
+          durationMs: Math.round(durationMs),
+          timedOut,
+          ipCountry,
           mode: resolveInboundMode(),
-          leadUuid,
-          email,
-          firstName: fields.first_name ?? "",
-          lastName: fields.last_name ?? "",
-          companyName: enrichment.name ?? fields.company_name ?? "",
-          domain: enrichment.canonicalDomain ?? domain,
-          decision,
-          enrichment,
-          answers: { help: fields.help ?? "", notes: fields.notes ?? "" },
         },
-        `inbound-lead:${leadUuid}`
-      );
+      });
+    }
 
-      // If Trigger.dev isn't configured, post a concise inline Slack alert (never block redirect).
-      if (!backgroundDispatch.queued) {
-        try {
+    // Dispatch CRM/Slack side effects without blocking the 303 redirect response.
+    if (decision.sendToCrm) {
+      const sideEffects = (async () => {
+        const dispatch = await deps.dispatchTask(
+          "process-inbound-lead",
+          {
+            mode: resolveInboundMode(),
+            leadUuid,
+            email,
+            firstName: fields.first_name ?? "",
+            lastName: fields.last_name ?? "",
+            companyName: enrichment.name ?? fields.company_name ?? "",
+            domain: enrichment.canonicalDomain ?? domain,
+            decision,
+            enrichment,
+            answers: { help: fields.help ?? "", notes: fields.notes ?? "" },
+          },
+          `inbound-lead:${leadUuid}`
+        );
+
+        if (!dispatch.queued) {
           await deps.postSlack(
             process.env.SLACK_LEADS_CHANNEL_ID,
             [
@@ -266,50 +313,21 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
               `• *Booking shown:* ${decision.showBooking ? "Yes" : "No"}`,
             ].join("\n")
           );
-        } catch (err) {
-          console.error("[slack] inline lead alert failed:", err);
         }
-      }
+      })();
+      scheduleBackground(c, sideEffects, deps.waitUntil);
     }
 
-    return {
-      isTest,
-      status: 303 as const,
-      redirectUrl: finalUrl,
-      body: {
-        decision,
-        enrichment,
-        wouldRedirectTo: finalUrl,
-        meta: {
-          durationMs: Math.round(durationMs),
-          timedOut,
-          ipCountry,
-          mode: resolveInboundMode(),
-          backgroundDispatch,
-        },
-      },
-    };
+    return c.redirect(finalUrl, 303);
   }
 
   /**
    * GET /r — Drop-in redirect endpoint for Tally, Typeform, Webflow, or HubSpot forms.
    * Append `?is_test=1` to inspect the full decision as JSON without redirecting.
    */
-  app.get("/r", async (c) => {
+  app.get("/r", (c) => {
     const fields = Object.fromEntries(new URL(c.req.url).searchParams.entries());
-    const ipCountry = c.req.header("x-vercel-ip-country") ?? null;
-    const outcome = await handleInboundSubmission(
-      fields,
-      ipCountry,
-      isTestAccessAllowed(c, fields.test_token)
-    );
-    if (outcome.status === 403) {
-      return c.json(outcome.body, 403);
-    }
-    if (outcome.isTest) {
-      return c.json(outcome.body);
-    }
-    return c.redirect(outcome.redirectUrl, outcome.status);
+    return handleInboundSubmission(c, fields);
   });
 
   /**
@@ -321,19 +339,7 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
     for (const [k, v] of Object.entries(raw)) {
       if (typeof v === "string") fields[k] = v;
     }
-    const ipCountry = c.req.header("x-vercel-ip-country") ?? null;
-    const outcome = await handleInboundSubmission(
-      fields,
-      ipCountry,
-      isTestAccessAllowed(c, fields.test_token)
-    );
-    if (outcome.status === 403) {
-      return c.json(outcome.body, 403);
-    }
-    if (outcome.isTest) {
-      return c.json(outcome.body);
-    }
-    return c.redirect(outcome.redirectUrl, outcome.status);
+    return handleInboundSubmission(c, fields);
   });
 
   /**

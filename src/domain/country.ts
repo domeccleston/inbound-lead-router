@@ -9,99 +9,6 @@
 
 export type SalesRegion = "US" | "EMEA" | "APAC";
 
-const COUNTRY_NAME_TO_ISO2: Record<string, string> = {
-  // Americas
-  "united states": "US",
-  "united states of america": "US",
-  usa: "US",
-  "u.s.": "US",
-  "u.s.a.": "US",
-  canada: "CA",
-  mexico: "MX",
-  brazil: "BR",
-  argentina: "AR",
-  chile: "CL",
-  colombia: "CO",
-  peru: "PE",
-  uruguay: "UY",
-  "costa rica": "CR",
-  panama: "PA",
-  ecuador: "EC",
-  cuba: "CU",
-
-  // EMEA
-  "united kingdom": "GB",
-  "great britain": "GB",
-  england: "GB",
-  scotland: "GB",
-  wales: "GB",
-  uk: "GB",
-  ireland: "IE",
-  germany: "DE",
-  france: "FR",
-  netherlands: "NL",
-  "the netherlands": "NL",
-  spain: "ES",
-  italy: "IT",
-  portugal: "PT",
-  belgium: "BE",
-  switzerland: "CH",
-  austria: "AT",
-  sweden: "SE",
-  norway: "NO",
-  denmark: "DK",
-  finland: "FI",
-  iceland: "IS",
-  poland: "PL",
-  czechia: "CZ",
-  "czech republic": "CZ",
-  hungary: "HU",
-  romania: "RO",
-  greece: "GR",
-  ukraine: "UA",
-  estonia: "EE",
-  latvia: "LV",
-  lithuania: "LT",
-  luxembourg: "LU",
-  israel: "IL",
-  "united arab emirates": "AE",
-  uae: "AE",
-  "saudi arabia": "SA",
-  qatar: "QA",
-  turkey: "TR",
-  turkiye: "TR",
-  egypt: "EG",
-  "south africa": "ZA",
-  nigeria: "NG",
-  kenya: "KE",
-  russia: "RU",
-  "russian federation": "RU",
-  belarus: "BY",
-  iran: "IR",
-  syria: "SY",
-
-  // APAC
-  australia: "AU",
-  "new zealand": "NZ",
-  japan: "JP",
-  singapore: "SG",
-  "south korea": "KR",
-  "republic of korea": "KR",
-  korea: "KR",
-  india: "IN",
-  china: "CN",
-  "hong kong": "HK",
-  taiwan: "TW",
-  indonesia: "ID",
-  malaysia: "MY",
-  philippines: "PH",
-  thailand: "TH",
-  vietnam: "VN",
-  pakistan: "PK",
-  bangladesh: "BD",
-  "north korea": "KP",
-};
-
 const AMERICAS_ISO2 = new Set([
   "US",
   "CA",
@@ -128,6 +35,7 @@ const AMERICAS_ISO2 = new Set([
   "TT",
   "BS",
   "BB",
+  "CU",
 ]);
 
 const APAC_ISO2 = new Set([
@@ -212,6 +120,51 @@ const EMEA_ISO2 = new Set([
   "IR",
   "SY",
 ]);
+
+export const ALL_REGION_ISO2: readonly string[] = [
+  ...AMERICAS_ISO2,
+  ...APAC_ISO2,
+  ...EMEA_ISO2,
+];
+
+/** Common aliases / alternate spellings beyond standard Intl.DisplayNames English names. */
+const COUNTRY_ALIASES: Record<string, string> = {
+  "united states of america": "US",
+  usa: "US",
+  "u.s.": "US",
+  "u.s.a.": "US",
+  "great britain": "GB",
+  england: "GB",
+  scotland: "GB",
+  wales: "GB",
+  uk: "GB",
+  "the netherlands": "NL",
+  "czech republic": "CZ",
+  uae: "AE",
+  turkey: "TR",
+  turkiye: "TR",
+  "russian federation": "RU",
+  "republic of korea": "KR",
+  korea: "KR",
+  myanmar: "MM",
+  burma: "MM",
+  "hong kong sar china": "HK",
+  "viet nam": "VN",
+};
+
+function buildCountryNameMap(): Record<string, string> {
+  const map: Record<string, string> = { ...COUNTRY_ALIASES };
+  const displayNames = new Intl.DisplayNames(["en"], { type: "region" });
+  for (const code of ALL_REGION_ISO2) {
+    const name = displayNames.of(code);
+    if (name) {
+      map[name.toLowerCase()] = code;
+    }
+  }
+  return map;
+}
+
+const COUNTRY_NAME_TO_ISO2: Record<string, string> = buildCountryNameMap();
 
 export function normalizeCountryCode(input?: string | null): string | null {
   const cleaned = input?.trim().toLowerCase().replace(/\s+/g, " ") ?? "";

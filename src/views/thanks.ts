@@ -1,4 +1,4 @@
-<!doctype html>
+export const THANKS_HTML = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -16,3 +16,4 @@
     <p><a href="/">← Back to form</a></p>
   </body>
 </html>
+`;

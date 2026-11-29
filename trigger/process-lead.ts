@@ -8,6 +8,7 @@ import {
   lookupCompanyAccountOwner,
   upsertInboundLeadRecords,
 } from "../src/integrations/attio";
+import { buildCalBookingUrl } from "../src/integrations/cal";
 import { enrichCompanyDeep } from "../src/integrations/enrichment";
 import { postSlackMessage } from "../src/integrations/slack";
 import type { InboundMode } from "../src/integrations/trigger";
@@ -40,12 +41,6 @@ const DEFAULT_DEPS: ProcessInboundLeadDeps = {
   postSlackMessage,
   logInfo: (message, properties) => logger.info(message, properties),
 };
-
-function assertLiveApproved(): void {
-  if (process.env.INBOUND_LIVE_ENABLED !== "true") {
-    throw new Error("Refusing live execution: INBOUND_LIVE_ENABLED is not 'true'");
-  }
-}
 
 export async function handleProcessInboundLead(
   payload: ProcessInboundLeadPayload,
@@ -91,6 +86,15 @@ export async function handleProcessInboundLead(
     }
   }
 
+  const recoveryBookingUrl = needsBookingOutreach
+    ? buildCalBookingUrl(decision.bookingUrl, {
+        firstName: payload.firstName,
+        lastName: payload.lastName,
+        email: payload.email,
+        leadUuid: payload.leadUuid,
+      })
+    : null;
+
   const header = needsBookingOutreach
     ? `🚨 *Missed booking link — follow up needed* (${payload.mode})`
     : `${decision.qualified ? "✅" : "ℹ️"} *New inbound lead* (${payload.mode})`;
@@ -102,8 +106,8 @@ export async function handleProcessInboundLead(
     `• *Tier:* ${decision.tierLabel} — ${decision.qualificationReason}`,
     `• *Route:* ${decision.accountOwnerEmail ? `Owner ${decision.accountOwnerEmail}` : decision.segment ?? "Fallback"}`,
     `• *Booking link shown:* ${payload.decision.showBooking ? "Yes" : "No"}`,
-    needsBookingOutreach
-      ? `• *Action:* Deep enrichment qualified this account after redirect — send ${decision.bookingUrl}`
+    recoveryBookingUrl
+      ? `• *Action:* Deep enrichment qualified this account after redirect — send ${recoveryBookingUrl}`
       : null,
     payload.answers.notes ? `• *Notes:* ${payload.answers.notes}` : null,
   ]
@@ -128,7 +132,6 @@ export async function handleProcessInboundLead(
     };
   }
 
-  assertLiveApproved();
   const records = await deps.upsertInboundLeadRecords({
     leadUuid: payload.leadUuid,
     email: payload.email,

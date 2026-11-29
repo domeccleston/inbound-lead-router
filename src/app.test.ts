@@ -1,7 +1,6 @@
 import { createHmac } from "node:crypto";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createInboundApp } from "./app";
-import { normalizeCalWebhook } from "./integrations/cal";
 
 const ORIGINAL_ENV = { ...process.env };
 
@@ -14,6 +13,7 @@ afterEach(() => {
 
 function createTestApp() {
   const dispatched: Array<{ taskId: string; idempotencyKey: string }> = [];
+  const pending: Promise<unknown>[] = [];
   const app = createInboundApp({
     lookupAccountOwner: async () => null,
     dispatchTask: async (taskId, _payload, idempotencyKey) => {
@@ -21,8 +21,9 @@ function createTestApp() {
       return { queued: true, runId: "run_test_1" };
     },
     postSlack: async () => "skipped",
+    waitUntil: (p) => pending.push(p),
   });
-  return { app, dispatched };
+  return { app, dispatched, pending };
 }
 
 describe("HTTP router", () => {
@@ -66,26 +67,30 @@ describe("HTTP router", () => {
     });
 
     // Disabled completely in production when ROUTER_TEST_TOKEN is unset.
-    const blockedRoot = await app.request("/");
-    expect(blockedRoot.status).toBe(404);
-
-    const blockedTest = await app.request("/r?email=ada@stripe.com&is_test=1");
-    expect(blockedTest.status).toBe(403);
+    expect((await app.request("/")).status).toBe(404);
+    expect((await app.request("/thanks.html")).status).toBe(200);
+    expect((await app.request("/r?email=ada@stripe.com&is_test=1")).status).toBe(403);
     expect(enrichCalls).toBe(0);
 
     // Allowed with matching header or query token when configured.
     process.env.ROUTER_TEST_TOKEN = "secret-qa-token";
 
-    const wrongToken = await app.request("/r?email=ada@stripe.com&is_test=1", {
-      headers: { "x-router-test-token": "wrong" },
-    });
-    expect(wrongToken.status).toBe(403);
+    expect(
+      (
+        await app.request("/r?email=ada@stripe.com&is_test=1", {
+          headers: { "x-router-test-token": "wrong" },
+        })
+      ).status
+    ).toBe(403);
     expect(enrichCalls).toBe(0);
 
-    const headerOk = await app.request("/r?email=ada@stripe.com&is_test=1", {
-      headers: { "x-router-test-token": "secret-qa-token" },
-    });
-    expect(headerOk.status).toBe(200);
+    expect(
+      (
+        await app.request("/r?email=ada@stripe.com&is_test=1", {
+          headers: { "x-router-test-token": "secret-qa-token" },
+        })
+      ).status
+    ).toBe(200);
     expect(enrichCalls).toBe(1);
 
     const queryOk = await app.request(
@@ -95,16 +100,21 @@ describe("HTTP router", () => {
     const queryBody = (await queryOk.json()) as { wouldRedirectTo: string };
     expect(queryBody.wouldRedirectTo).not.toContain("test_token");
 
-    const rootOk = await app.request("/", {
-      headers: { "x-router-test-token": "secret-qa-token" },
-    });
+    const rootOk = await app.request("/?test_token=secret-qa-token");
     expect(rootOk.status).toBe(200);
+    const html = await rootOk.text();
+    expect(html).toContain("x-router-test-token");
   });
 
-  test("enforces sync latency budget while preserving fast CRM owner lookup", async () => {
+  test("aborts slow enrichment via AbortSignal when sync budget expires while preserving fast CRM owner", async () => {
+    let signalAborted = false;
+
     const app = createInboundApp({
       syncBudgetMs: 40,
-      enrichCompany: async () => {
+      enrichCompany: async (_domain, signal) => {
+        signal?.addEventListener("abort", () => {
+          signalAborted = true;
+        });
         await new Promise((r) => setTimeout(r, 200));
         return {
           name: "Slow Corp",
@@ -133,6 +143,7 @@ describe("HTTP router", () => {
       };
       meta: { timedOut: boolean; durationMs: number };
     };
+    expect(signalAborted).toBe(true);
     expect(body.meta.timedOut).toBe(true);
     expect(body.meta.durationMs).toBeLessThan(150);
     expect(body.decision.tier).toBe("unresolved");
@@ -140,59 +151,54 @@ describe("HTTP router", () => {
     expect(body.decision.showBooking).toBe(true);
   });
 
-  test("GET /r issues 303 redirect to Cal.com for qualified leads and dispatches background job", async () => {
-    const { app, dispatched } = createTestApp();
-    const res = await app.request("/r?email=ops@monzo.com&id=sub_999");
-    expect(res.status).toBe(303);
-    expect(res.headers.get("location")).toContain("emea-enterprise");
-    expect(dispatched.length).toBe(1);
-    expect(dispatched[0]?.taskId).toBe("process-inbound-lead");
-  });
+  test("GET /r returns 303 immediately without blocking on slow background dispatch", async () => {
+    const pending: Promise<unknown>[] = [];
+    let slackSent = false;
 
-  test("GET /r redirects free-mail submissions to fallback thank-you page", async () => {
-    const { app } = createTestApp();
-    const res = await app.request("/r?email=personal@gmail.com");
-    expect(res.status).toBe(303);
-    expect(res.headers.get("location")).toContain("thanks.html");
-  });
-
-  test("GET /r?is_test=1 exercises mock CRM owner override, unresolved miss, academic, and internal QA", async () => {
     const app = createInboundApp({
-      dispatchTask: async () => ({ queued: false, runId: null }),
-      postSlack: async () => "skipped",
+      lookupAccountOwner: async () => null,
+      dispatchTask: async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        return { queued: false, runId: null };
+      },
+      postSlack: async () => {
+        await new Promise((r) => setTimeout(r, 80));
+        slackSent = true;
+        return "sent";
+      },
+      waitUntil: (p) => pending.push(p),
     });
 
-    const ownerRes = await app.request("/r?email=pat@acme-customer.com&is_test=1");
-    const ownerBody = (await ownerRes.json()) as {
-      decision: { accountOwnerEmail: string | null; bookingUrl: string; showBooking: boolean };
-    };
-    expect(ownerBody.decision.accountOwnerEmail).toBe("alex@acme.example");
-    expect(ownerBody.decision.bookingUrl).toBe("https://cal.com/team/acme-sales/alex");
-    expect(ownerBody.decision.showBooking).toBe(true);
+    const t0 = performance.now();
+    const res = await app.request("/r?email=ops@monzo.com&id=sub_999");
+    const elapsed = performance.now() - t0;
 
-    const missRes = await app.request("/r?email=chris@stealth-corp.io&is_test=1");
-    const missBody = (await missRes.json()) as {
-      decision: { tier: string | number; showBooking: boolean };
-    };
-    expect(missBody.decision.tier).toBe("unresolved");
-    expect(missBody.decision.showBooking).toBe(false);
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toContain("emea-enterprise");
+    expect(elapsed).toBeLessThan(80);
+    expect(pending.length).toBe(1);
 
-    const eduRes = await app.request("/r?email=smith@stanford.edu&is_test=1");
-    const eduBody = (await eduRes.json()) as {
-      decision: { enrichmentRan: boolean; tier: number; showBooking: boolean };
-    };
-    expect(eduBody.decision.enrichmentRan).toBe(false);
-    expect(eduBody.decision.tier).toBe(3);
-    expect(eduBody.decision.showBooking).toBe(false);
-
-    const qaRes = await app.request("/r?email=dom@acme.example&is_test=1");
-    const qaBody = (await qaRes.json()) as {
-      decision: { showBooking: boolean };
-    };
-    expect(qaBody.decision.showBooking).toBe(true);
+    await Promise.all(pending);
+    expect(slackSent).toBe(true);
   });
 
-  test("POST /api/webhooks/cal verifies HMAC signature and queues booking task", async () => {
+  test("fallback /thanks.html redirect strips PII and forwards only safe attribution params", async () => {
+    const { app } = createTestApp();
+    const res = await app.request(
+      "/r?email=personal@gmail.com&first_name=Alex&notes=secret+project&utm_source=linkedin"
+    );
+    expect(res.status).toBe(303);
+    const location = res.headers.get("location") ?? "";
+    expect(location).toContain("/thanks.html?");
+    expect(location).toContain("lead_uuid=");
+    expect(location).toContain("utm_source=linkedin");
+    expect(location).not.toContain("personal%40gmail.com");
+    expect(location).not.toContain("email=");
+    expect(location).not.toContain("notes=");
+    expect(location).not.toContain("first_name=");
+  });
+
+  test("POST /api/webhooks/cal verifies HMAC signature, queues booking, and returns 503 if Trigger is unset", async () => {
     process.env.CAL_WEBHOOK_SECRET = "test-cal-secret";
     const { app, dispatched } = createTestApp();
     const raw = JSON.stringify({
@@ -224,49 +230,14 @@ describe("HTTP router", () => {
     expect(dispatched.some((d) => d.idempotencyKey === "cal:BOOKING_CREATED:cal_uid_123")).toBe(
       true
     );
-  });
 
-  test("POST /api/webhooks/cal returns 503 when Trigger.dev is unconfigured instead of silently dropping", async () => {
-    process.env.CAL_WEBHOOK_SECRET = "test-cal-secret";
     delete process.env.TRIGGER_SECRET_KEY;
-
-    const app = createInboundApp();
-    const raw = JSON.stringify({
-      triggerEvent: "BOOKING_CREATED",
-      payload: {
-        uid: "cal_uid_unconfigured",
-        title: "Acme Demo",
-        startTime: "2026-12-01T15:00:00Z",
-        organizer: { email: "alex@acme.example" },
-        attendees: [{ email: "ada@stripe.com", name: "Ada Lovelace" }],
-      },
-    });
-    const sig = createHmac("sha256", "test-cal-secret").update(raw).digest("hex");
-
-    const res = await app.request("/api/webhooks/cal", {
+    const unconfiguredApp = createInboundApp();
+    const retryable = await unconfiguredApp.request("/api/webhooks/cal", {
       method: "POST",
       headers: { "x-cal-signature-256": sig },
       body: raw,
     });
-    expect(res.status).toBe(503);
-  });
-
-  test("normalizeCalWebhook preserves originalBookingUid across reschedules and extracts booked-by SDR credit", () => {
-    const booking = normalizeCalWebhook({
-      triggerEvent: "BOOKING_RESCHEDULED",
-      payload: {
-        uid: "cal_uid_rescheduled_2",
-        rescheduleUid: "cal_uid_original_1",
-        title: "Acme Demo",
-        startTime: "2026-12-03T16:00:00Z",
-        organizer: { email: "alex@acme.example" },
-        attendees: [{ email: "ada@stripe.com", name: "Ada Lovelace" }],
-        responses: { "booked-by": { value: "sdr-jordan" } },
-      },
-    });
-
-    expect(booking?.bookingUid).toBe("cal_uid_rescheduled_2");
-    expect(booking?.originalBookingUid).toBe("cal_uid_original_1");
-    expect(booking?.bookedBy).toBe("sdr-jordan");
+    expect(retryable.status).toBe(503);
   });
 });

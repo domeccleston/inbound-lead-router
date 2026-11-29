@@ -43,6 +43,9 @@ jobs:
           WATCHDOG_ALERT_CHANNEL_ID: ${{ vars.WATCHDOG_ALERT_CHANNEL_ID }}
           SLACK_LEADS_CHANNEL_ID: ${{ vars.SLACK_LEADS_CHANNEL_ID }}
           SLACK_MEETINGS_CHANNEL_ID: ${{ vars.SLACK_MEETINGS_CHANNEL_ID }}
+          WATCHDOG_TIMEZONE: ${{ vars.WATCHDOG_TIMEZONE }}
+          WATCHDOG_LEADS_MAX_MINUTES: ${{ vars.WATCHDOG_LEADS_MAX_MINUTES }}
+          WATCHDOG_MEETINGS_MAX_MINUTES: ${{ vars.WATCHDOG_MEETINGS_MAX_MINUTES }}
           APPLY: ${{ github.event_name == 'schedule' || inputs.apply }}
         run: |
           if [ -z "$WATCHDOG_SLACK_BOT_TOKEN" ]; then

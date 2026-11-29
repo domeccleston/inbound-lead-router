@@ -39,7 +39,9 @@ export interface ChannelState {
 export type WatchdogState = Record<string, ChannelState>;
 
 const TEST_NOISE_RE =
-  /\b(backfill|canary|cancelled|canceled)\b|\[(test|staging|shadow)\]|\(shadow\)|\btest (submission|booking|notification)\b/i;
+  /\b(backfill|canary)\b|\[(test|staging|shadow)\]|\(shadow\)|\btest (submission|booking|notification)\b/i;
+
+const CANCELLED_RE = /\b(cancelled|canceled)\b/i;
 
 /**
  * Counts weekday business-hour minutes between `startMs` and `endMs` in `timeZone`
@@ -86,9 +88,11 @@ export function isProductionNotification(
   const haystack = `${message.text ?? ""} ${JSON.stringify(message.blocks ?? [])}`;
   if (TEST_NOISE_RE.test(haystack)) return false;
 
-  return kind === "leads"
-    ? /new inbound lead|missed booking link|inbound lead/i.test(haystack)
-    : /meeting (created|booked|rescheduled)/i.test(haystack);
+  if (kind === "meetings") {
+    if (CANCELLED_RE.test(haystack)) return false;
+    return /meeting (created|booked|rescheduled)/i.test(haystack);
+  }
+  return /new inbound lead|missed booking link|inbound lead/i.test(haystack);
 }
 
 /**

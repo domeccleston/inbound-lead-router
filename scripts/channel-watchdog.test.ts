@@ -7,21 +7,19 @@ import {
 
 describe("channel-watchdog", () => {
   test("counts only weekday business hours and ignores nights/weekends", () => {
-    // Saturday 10:00 UTC -> Sunday 18:00 UTC should yield 0 active minutes
     const sat = Date.parse("2026-11-28T10:00:00Z");
     const sun = Date.parse("2026-11-29T18:00:00Z");
     expect(activeBusinessMinutes(sat, sun, { timeZone: "UTC" })).toBe(0);
 
-    // Monday 09:00 UTC -> Monday 11:30 UTC should yield 150 active minutes
     const monStart = Date.parse("2026-11-30T09:00:00Z");
     const monEnd = Date.parse("2026-11-30T11:30:00Z");
     expect(activeBusinessMinutes(monStart, monEnd, { timeZone: "UTC" })).toBe(150);
   });
 
-  test("filters out shadow, test, backfill, and thread-reply messages", () => {
+  test("filters shadow/test/thread noise and scopes cancelled filtering to meetings", () => {
     expect(
       isProductionNotification(
-        { text: "✅ *New inbound lead* (live)\n• Company: Stripe", ts: "1" },
+        { text: "✅ *New inbound lead* (live)\n• Notes: cancelled competitor contract", ts: "1" },
         "leads"
       )
     ).toBe(true);
@@ -34,10 +32,7 @@ describe("channel-watchdog", () => {
     ).toBe(false);
 
     expect(
-      isProductionNotification(
-        { text: "[test] New inbound lead", ts: "1" },
-        "leads"
-      )
+      isProductionNotification({ text: "[test] New inbound lead", ts: "1" }, "leads")
     ).toBe(false);
 
     expect(
@@ -48,11 +43,12 @@ describe("channel-watchdog", () => {
     ).toBe(false);
 
     expect(
-      isProductionNotification(
-        { text: "📅 *Meeting created* (live)", ts: "1" },
-        "meetings"
-      )
+      isProductionNotification({ text: "📅 *Meeting created* (live)", ts: "1" }, "meetings")
     ).toBe(true);
+
+    expect(
+      isProductionNotification({ text: "📅 *Meeting cancelled* (live)", ts: "1" }, "meetings")
+    ).toBe(false);
   });
 
   test("escalates silence exponentially and emits recovery once traffic resumes", () => {

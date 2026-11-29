@@ -3,14 +3,11 @@ import { tasks } from "@trigger.dev/sdk/v3";
 export type InboundMode = "shadow" | "live";
 
 /**
- * Two-key live gate: both `INBOUND_MODE=live` and `INBOUND_LIVE_ENABLED=true`
- * must be set before background workers write to production CRM/Slack.
+ * Defaults to `"shadow"` until `INBOUND_MODE=live` is explicitly set.
+ * Production CRM/Slack writes are additionally guarded by `ENVIRONMENT=production`.
  */
 export function resolveInboundMode(): InboundMode {
-  return process.env.INBOUND_MODE === "live" &&
-    process.env.INBOUND_LIVE_ENABLED === "true"
-    ? "live"
-    : "shadow";
+  return process.env.INBOUND_MODE === "live" ? "live" : "shadow";
 }
 
 export async function dispatchBackgroundTask(

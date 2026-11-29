@@ -6,7 +6,6 @@ import { handleProcessInboundLead } from "./process-lead";
 const ORIGINAL_ENV = { ...process.env };
 
 afterEach(() => {
-  process.env.INBOUND_LIVE_ENABLED = ORIGINAL_ENV.INBOUND_LIVE_ENABLED;
   process.env.SLACK_SHADOW_LEADS_CHANNEL_ID = ORIGINAL_ENV.SLACK_SHADOW_LEADS_CHANNEL_ID;
   process.env.SLACK_SHADOW_MEETINGS_CHANNEL_ID =
     ORIGINAL_ENV.SLACK_SHADOW_MEETINGS_CHANNEL_ID;
@@ -71,8 +70,10 @@ describe("handleProcessInboundLead", () => {
     expect(res.mode).toBe("shadow");
   });
 
-  test("runs deep enrichment for unresolved misses and flags needsBookingOutreach on recovery", async () => {
+  test("runs deep enrichment for unresolved misses and posts prefilled recovery booking link", async () => {
     let deepCalls = 0;
+    let slackText = "";
+
     const decision = evaluateLeadRoute({
       leadUuid: "lead-unresolved-1",
       email: "vp@alias-corp.io",
@@ -122,20 +123,24 @@ describe("handleProcessInboundLead", () => {
           };
         },
         lookupCompanyAccountOwner: async () => null,
-        postSlackMessage: async () => "sent",
+        postSlackMessage: async (_ch, text) => {
+          slackText = text;
+          return "sent";
+        },
         logInfo: () => {},
       }
     );
 
     expect(deepCalls).toBe(1);
     expect(res.needsBookingOutreach).toBe(true);
+    expect(slackText).toContain("name=Pat+VP");
+    expect(slackText).toContain("email=vp%40alias-corp.io");
+    expect(slackText).toContain("metadata%5Blead_uuid%5D=lead-unresolved-1");
   });
 });
 
 describe("handleProcessCalBooking", () => {
   test("upserts booking record keyed on originalBookingUid and skips owner assignment for gmail attendees", async () => {
-    process.env.INBOUND_LIVE_ENABLED = "true";
-
     const bookingUpserts: string[] = [];
     let ownerCalls = 0;
 
@@ -157,7 +162,7 @@ describe("handleProcessCalBooking", () => {
       },
       {
         upsertInboundLeadRecords: async () => ({
-          companyId: null, // free-mail skips company creation
+          companyId: null,
           personId: "person_gmail",
           noteId: null,
         }),

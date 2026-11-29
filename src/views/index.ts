@@ -1,4 +1,4 @@
-<!doctype html>
+export const DEMO_HTML = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
@@ -210,7 +210,6 @@
       </header>
 
       <div class="grid">
-        <!-- Left: Outcome presets + live form -->
         <section class="card">
           <h2>All Routing Outcomes</h2>
 
@@ -252,7 +251,6 @@
           </form>
         </section>
 
-        <!-- Right: Live decision inspector -->
         <section class="card">
           <h2>Decision Output</h2>
           <div id="banner" class="outcome-banner ok">Loading…</div>
@@ -280,6 +278,7 @@
         { group: "booking", label: "US SMB (Funded)", first_name: "Sam", last_name: "Founder", email: "sam@seedco.ai", help: "Book a demo" },
         { group: "booking", label: "EMEA Enterprise", first_name: "Alan", last_name: "Turing", email: "alan@monzo.com", help: "Book a demo" },
         { group: "booking", label: "EMEA SMB (Funded)", first_name: "Lena", last_name: "Weber", email: "lena@euroai.de", help: "Book a demo" },
+        { group: "booking", label: "APAC", first_name: "Melanie", last_name: "Perkins", email: "melanie@canva.com", help: "Book a demo" },
         { group: "booking", label: "CRM Owner Sticky", first_name: "Pat", last_name: "Buyer", email: "pat@acme-customer.com", help: "Book a demo" },
 
         // Fallback
@@ -295,6 +294,7 @@
         { group: "special", label: "Internal QA Always-Book", first_name: "Dom", last_name: "QA", email: "dom@acme.example", help: "Book a demo" },
       ];
 
+      const testToken = new URLSearchParams(window.location.search).get("test_token");
       const form = document.getElementById("lead-form");
       const containers = {
         booking: document.getElementById("presets-booking"),
@@ -302,6 +302,15 @@
         special: document.getElementById("presets-special"),
       };
       const buttons = [];
+
+      function esc(value) {
+        return String(value ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
 
       function setActiveButton(btn) {
         buttons.forEach((b) => b.classList.toggle("active", b === btn));
@@ -341,12 +350,22 @@
           is_test: "1",
         });
 
-        const res = await fetch("/r?" + params.toString());
+        const headers = testToken ? { "x-router-test-token": testToken } : {};
+        const res = await fetch("/r?" + params.toString(), { headers });
         const data = await res.json();
         const d = data.decision;
         const e = data.enrichment;
 
         const banner = document.getElementById("banner");
+        if (!res.ok) {
+          banner.className = "outcome-banner warn";
+          banner.innerHTML = \`<span>Request blocked (\${esc(data.error || res.status)})</span><span>\${esc(res.status)}</span>\`;
+          document.getElementById("details").innerHTML = "";
+          document.getElementById("redirect-url").textContent = "";
+          document.getElementById("raw-json").textContent = JSON.stringify(data, null, 2);
+          return;
+        }
+
         if (!d) {
           banner.className = "outcome-banner skip";
           banner.innerHTML = "<span>Invalid email → Fallback</span><span>303</span>";
@@ -361,28 +380,28 @@
           const routeLabel = d.accountOwnerEmail
             ? "Owner Sticky → " + d.accountOwnerEmail
             : "Instant Booking → " + d.segment;
-          banner.innerHTML = `<span>✓ ${routeLabel}</span><span>${d.tierLabel}</span>`;
+          banner.innerHTML = \`<span>✓ \${esc(routeLabel)}</span><span>\${esc(d.tierLabel)}</span>\`;
         } else if (!d.sendToCrm) {
           banner.className = "outcome-banner skip";
-          banner.innerHTML = `<span>⊘ Excluded from Sales CRM (Support)</span><span>Fallback</span>`;
+          banner.innerHTML = "<span>⊘ Excluded from Sales CRM (Support)</span><span>Fallback</span>";
         } else {
           banner.className = "outcome-banner warn";
-          banner.innerHTML = `<span>→ Fallback Page (Async Follow-up)</span><span>${d.tierLabel}</span>`;
+          banner.innerHTML = \`<span>→ Fallback Page (Async Follow-up)</span><span>\${esc(d.tierLabel)}</span>\`;
         }
 
         const rows = [
-          ["Qualified", `${d.qualified ? "Yes" : "No"} (${d.qualificationReason})`],
-          ["Enrichment", d.enrichmentRan
-            ? (e.name ? `${e.name} · ${e.employees ?? "?"} emp · ${formatFunding(e.funding)} · ${e.country ?? "?"}` : "Ran — no match (unresolved)")
-            : "Skipped (free-mail / academic)"],
-          ["CRM Owner", d.accountOwnerEmail || "None (territory round-robin)"],
-          ["Send to CRM", d.sendToCrm ? "Yes (async via Trigger.dev)" : "No (filtered out)"],
-          ["Lead UUID", `<code>${d.leadUuid}</code>`],
-          ["Latency", `${data.meta.durationMs} ms · mode=${data.meta.mode}`],
+          ["Qualified", esc(\`\${d.qualified ? "Yes" : "No"} (\${d.qualificationReason})\`)],
+          ["Enrichment", esc(d.enrichmentRan
+            ? (e.name ? \`\${e.name} · \${e.employees ?? "?"} emp · \${formatFunding(e.funding)} · \${e.country ?? "?"}\` : "Ran — no match (unresolved)")
+            : "Skipped (free-mail / academic)")],
+          ["CRM Owner", esc(d.accountOwnerEmail || "None (territory round-robin)")],
+          ["Send to CRM", esc(d.sendToCrm ? "Yes (async via Trigger.dev)" : "No (filtered out)")],
+          ["Lead UUID", \`<code>\${esc(d.leadUuid)}</code>\`],
+          ["Latency", esc(\`\${data.meta.durationMs} ms · mode=\${data.meta.mode}\`)],
         ];
 
         document.getElementById("details").innerHTML = rows
-          .map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`)
+          .map(([k, v]) => \`<dt>\${esc(k)}</dt><dd>\${v}</dd>\`)
           .join("");
 
         document.getElementById("redirect-url").textContent = data.wouldRedirectTo;
@@ -396,3 +415,4 @@
     </script>
   </body>
 </html>
+`;

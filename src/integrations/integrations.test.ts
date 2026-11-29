@@ -5,11 +5,13 @@ import {
   upsertCalBookingRecord,
   upsertInboundLeadRecords,
 } from "./attio";
+import { normalizeCalWebhook } from "./cal";
 import {
   enrichCompanyDeep,
   enrichCompanyRealtime,
   enrichWithParallel,
-  isDisallowedRedirectHost,
+  getEnrichmentCacheSize,
+  isPrivateOrReservedIp,
   resetEnrichmentCache,
   resolveCanonicalDomain,
   type FetchLike,
@@ -32,7 +34,6 @@ afterEach(() => {
     "ATTIO_API_KEY",
     "SLACK_BOT_TOKEN",
     "INBOUND_MODE",
-    "INBOUND_LIVE_ENABLED",
   ]) {
     if (ORIGINAL_ENV[key] === undefined) delete process.env[key];
     else process.env[key] = ORIGINAL_ENV[key];
@@ -55,7 +56,6 @@ describe("Parallel Tasks API async polling", () => {
         );
       }
       if (url.endsWith("/v1/tasks/runs/run_abc_123/result")) {
-        // First poll returns 202 (still running), second poll returns completed payload.
         if (calls.filter((c) => c.includes("/result")).length === 1) {
           return new Response(JSON.stringify({ status: "running" }), { status: 202 });
         }
@@ -134,41 +134,75 @@ describe("Parallel Tasks API async polling", () => {
   });
 });
 
-describe("enrichment caching & canonical domain hardening", () => {
-  test("rejects private IPs and SSO/SaaS/parking redirect hosts", async () => {
-    expect(isDisallowedRedirectHost("127.0.0.1")).toBe(true);
-    expect(isDisallowedRedirectHost("login.microsoftonline.com")).toBe(true);
-    expect(isDisallowedRedirectHost("shop.myshopify.com")).toBe(true);
-    expect(isDisallowedRedirectHost("stripe.com")).toBe(false);
+describe("enrichment SSRF protection & bounded caching", () => {
+  test("validates redirect hops manually before issuing requests (blocks metadata IP, private DNS, SSO)", async () => {
+    expect(isPrivateOrReservedIp("169.254.169.254")).toBe(true);
+    expect(isPrivateOrReservedIp("10.0.0.5")).toBe(true);
+    expect(isPrivateOrReservedIp("::ffff:127.0.0.1")).toBe(true);
+    expect(isPrivateOrReservedIp("93.184.216.34")).toBe(false);
 
-    const redirectToSso = (async () =>
-      ({ url: "https://login.microsoftonline.com/common" }) as Response) as FetchLike;
-    expect(await resolveCanonicalDomain("corp.example", 500, redirectToSso)).toBe(
-      "corp.example"
-    );
+    // 1. Safe redirect succeeds across manual hops.
+    const safeFetched: string[] = [];
+    const safeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(init?.redirect).toBe("manual");
+      const url = String(input);
+      safeFetched.push(url);
+      if (url === "https://oldbrand.com/") {
+        return new Response(null, {
+          status: 301,
+          headers: { location: "https://www.newbrand.com/welcome" },
+        });
+      }
+      return new Response(null, { status: 200 });
+    }) as FetchLike;
 
-    const redirectToBrand = (async () =>
-      ({ url: "https://www.newbrand.com/welcome" }) as Response) as FetchLike;
-    expect(await resolveCanonicalDomain("oldbrand.com", 500, redirectToBrand)).toBe(
-      "newbrand.com"
-    );
+    expect(
+      await resolveCanonicalDomain("oldbrand.com", {
+        fetchFn: safeFetch,
+        lookupHostFn: async () => ["93.184.216.34"],
+      })
+    ).toBe("newbrand.com");
+    expect(safeFetched).toEqual([
+      "https://oldbrand.com/",
+      "https://www.newbrand.com/welcome",
+    ]);
+
+    // 2. Blocked redirects (metadata IP, RFC1918 DNS target, SSO login) never call fetch on target.
+    for (const [domain, location, ips] of [
+      ["evil.com", "http://169.254.169.254/latest/meta-data/", undefined],
+      ["rebind.com", "https://private-target.com/admin", { "private-target.com": ["10.0.0.5"] }],
+      ["corp.example", "https://login.microsoftonline.com/common", undefined],
+    ] as const) {
+      const fetched: string[] = [];
+      const res = await resolveCanonicalDomain(domain, {
+        fetchFn: (async (input: RequestInfo | URL) => {
+          fetched.push(String(input));
+          return new Response(null, { status: 302, headers: { location } });
+        }) as FetchLike,
+        lookupHostFn: async (host) =>
+          (ips as Record<string, string[]> | undefined)?.[host] ?? ["93.184.216.34"],
+      });
+      expect(res).toBe(domain);
+      expect(fetched).toEqual([`https://${domain}/`]);
+    }
   });
 
-  test("does not cache transient PDL 500 errors and skips HEAD on cached domains", async () => {
+  test("does not cache transient PDL 500 errors, skips HEAD on cache hit, and bounds cache size", async () => {
     process.env.ENRICHMENT_PROVIDER = "pdl";
     process.env.PDL_API_KEY = "pdl_test_key";
 
     let pdlCalls = 0;
     let headCalls = 0;
 
-    const mockFetch = (async () => {
+    const mockFetch = (async (input: RequestInfo | URL) => {
+      const domain = new URL(String(input)).searchParams.get("website") ?? "";
       pdlCalls++;
-      if (pdlCalls === 1) {
+      if (domain === "flaky.io" && pdlCalls === 1) {
         return new Response("upstream error", { status: 500 });
       }
       return new Response(
         JSON.stringify({
-          name: "Recovered Corp",
+          name: `Corp ${domain}`,
           employee_count: 350,
           location: { country: "united states" },
         }),
@@ -184,26 +218,58 @@ describe("enrichment caching & canonical domain hardening", () => {
     const first = await enrichCompanyRealtime("flaky.io", {
       fetchFn: mockFetch,
       resolveDomainFn,
+      maxCacheEntries: 2,
     });
     expect(first.name).toBeNull();
 
-    // Second call must retry because the 500 error was NOT cached.
+    // Retries because the 500 error was NOT cached.
     const second = await enrichCompanyRealtime("flaky.io", {
       fetchFn: mockFetch,
       resolveDomainFn,
+      maxCacheEntries: 2,
     });
-    expect(second.name).toBe("Recovered Corp");
+    expect(second.name).toBe("Corp flaky.io");
     expect(pdlCalls).toBe(2);
-    expect(headCalls).toBe(2);
 
-    // Third call hits cache directly and skips HEAD redirect check.
+    // Cache hit skips HEAD and PDL.
     const third = await enrichCompanyRealtime("flaky.io", {
       fetchFn: mockFetch,
       resolveDomainFn,
+      maxCacheEntries: 2,
     });
-    expect(third.name).toBe("Recovered Corp");
+    expect(third.name).toBe("Corp flaky.io");
     expect(pdlCalls).toBe(2);
     expect(headCalls).toBe(2);
+
+    // Adding 2 more domains evicts the oldest entry, keeping cache bounded at maxCacheEntries.
+    await enrichCompanyRealtime("two.io", { fetchFn: mockFetch, resolveDomainFn, maxCacheEntries: 2 });
+    await enrichCompanyRealtime("three.io", { fetchFn: mockFetch, resolveDomainFn, maxCacheEntries: 2 });
+    expect(getEnrichmentCacheSize()).toBe(2);
+  });
+});
+
+describe("Cal.com webhook normalization", () => {
+  test("preserves originalBookingUid, extracts booked-by, and skips internal attendees before prospect", () => {
+    const booking = normalizeCalWebhook({
+      triggerEvent: "BOOKING_RESCHEDULED",
+      payload: {
+        uid: "cal_uid_rescheduled_2",
+        rescheduleUid: "cal_uid_original_1",
+        title: "Acme Demo",
+        startTime: "2026-12-03T16:00:00Z",
+        organizer: { email: "alex@acme.example" },
+        attendees: [
+          { email: "sdr@acme.example", name: "Internal SDR" },
+          { email: "ada@stripe.com", name: "Ada Lovelace" },
+        ],
+        responses: { "booked-by": { value: "sdr-jordan" } },
+      },
+    });
+
+    expect(booking?.bookingUid).toBe("cal_uid_rescheduled_2");
+    expect(booking?.originalBookingUid).toBe("cal_uid_original_1");
+    expect(booking?.attendeeEmail).toBe("ada@stripe.com");
+    expect(booking?.bookedBy).toBe("sdr-jordan");
   });
 });
 
@@ -212,27 +278,20 @@ describe("Attio CRM sync safety & idempotency", () => {
     process.env.ATTIO_API_KEY = "attio_test_key";
     process.env.ENVIRONMENT = "production";
 
-    const requests: Array<{ method: string; path: string; body?: unknown }> = [];
+    const requests: Array<{ method: string; path: string }> = [];
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
-      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
-      requests.push({ method, path: `${url.pathname}${url.search}`, body });
+      requests.push({ method, path: `${url.pathname}${url.search}` });
 
       if (url.pathname === "/v2/objects/people/records") {
-        return new Response(
-          JSON.stringify({ data: { id: { record_id: "person_1" } } }),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify({ data: { id: { record_id: "person_1" } } }));
       }
       if (url.pathname === "/v2/notes" && method === "GET") {
-        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        return new Response(JSON.stringify({ data: [] }));
       }
       if (url.pathname === "/v2/notes" && method === "POST") {
-        return new Response(
-          JSON.stringify({ data: { id: { note_id: "note_1" } } }),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify({ data: { id: { note_id: "note_1" } } }));
       }
       return new Response("unexpected", { status: 500 });
     }) as FetchLike;
@@ -253,16 +312,12 @@ describe("Attio CRM sync safety & idempotency", () => {
     expect(result.personId).toBe("person_1");
     expect(requests.some((r) => r.path.includes("/objects/companies/"))).toBe(false);
 
-    const ownerResult = await assignCompanyOwnerIfEmpty(
-      "comp_1",
-      "rep@acme.example",
-      "gmail.com",
-      mockFetch
-    );
-    expect(ownerResult).toBe("skipped");
+    expect(
+      await assignCompanyOwnerIfEmpty("comp_1", "rep@acme.example", "gmail.com", mockFetch)
+    ).toBe("skipped");
   });
 
-  test("links Person to Company and persists routing metadata in an idempotent Attio note", async () => {
+  test("preserves curated Company name on existing records and links Person to Company with plaintext note", async () => {
     process.env.ATTIO_API_KEY = "attio_test_key";
     process.env.ENVIRONMENT = "production";
 
@@ -273,26 +328,26 @@ describe("Attio CRM sync safety & idempotency", () => {
       const body = init?.body ? JSON.parse(String(init.body)) : undefined;
       requests.push({ method, path: `${url.pathname}${url.search}`, body });
 
-      if (url.pathname === "/v2/objects/companies/records") {
+      if (url.pathname === "/v2/objects/companies/records/query") {
         return new Response(
-          JSON.stringify({ data: { id: { record_id: "comp_stripe" } } }),
-          { status: 200 }
+          JSON.stringify({
+            data: [
+              {
+                id: { record_id: "comp_stripe" },
+                values: { name: [{ value: "Stripe, Inc. (Curated)" }] },
+              },
+            ],
+          })
         );
       }
       if (url.pathname === "/v2/objects/people/records") {
-        return new Response(
-          JSON.stringify({ data: { id: { record_id: "person_ada" } } }),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify({ data: { id: { record_id: "person_ada" } } }));
       }
       if (url.pathname === "/v2/notes" && method === "GET") {
-        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        return new Response(JSON.stringify({ data: [] }));
       }
       if (url.pathname === "/v2/notes" && method === "POST") {
-        return new Response(
-          JSON.stringify({ data: { id: { note_id: "note_lead_1" } } }),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify({ data: { id: { note_id: "note_lead_1" } } }));
       }
       return new Response("unexpected", { status: 500 });
     }) as FetchLike;
@@ -304,7 +359,7 @@ describe("Attio CRM sync safety & idempotency", () => {
         firstName: "Ada",
         lastName: "Lovelace",
         domain: "stripe.com",
-        companyName: "Stripe",
+        companyName: "Noisy Enriched Stripe",
         tierLabel: "Inbound Tier 1",
         segment: "US Enterprise",
         enrichment: { employees: 8_000, funding: 8_700_000_000, country: "US" },
@@ -319,31 +374,50 @@ describe("Attio CRM sync safety & idempotency", () => {
       noteId: "note_lead_1",
     });
 
+    // Existing company with a curated name must NOT be overwritten via PUT/PATCH.
+    expect(
+      requests.some(
+        (r) =>
+          (r.method === "PUT" || r.method === "PATCH") &&
+          r.path.includes("/objects/companies/")
+      )
+    ).toBe(false);
+
     const personReq = requests.find((r) => r.path.includes("/objects/people/"));
     expect(JSON.stringify(personReq?.body)).toContain('"target_record_id":"comp_stripe"');
 
     const noteReq = requests.find((r) => r.method === "POST" && r.path === "/v2/notes");
-    expect(JSON.stringify(noteReq?.body)).toContain("lead-stripe-1");
-    expect(JSON.stringify(noteReq?.body)).toContain("US Enterprise");
+    expect((noteReq?.body as { data?: { format?: string } })?.data?.format).toBe("plaintext");
     expect(JSON.stringify(noteReq?.body)).toContain("Need SSO");
   });
 
-  test("upsertCalBookingRecord updates existing booking note keyed on originalBookingUid across reschedules", async () => {
+  test("upsertCalBookingRecord creates before deleting and tracks A -> B -> C reschedules & post-reschedule cancels", async () => {
     process.env.ATTIO_API_KEY = "attio_test_key";
     process.env.ENVIRONMENT = "production";
 
     const storedNotes: Array<{ id: { note_id: string }; title: string; content_plaintext: string }> =
       [];
+    const ops: string[] = [];
     let seq = 0;
+    let failNextPost = false;
 
     const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(String(input));
       const method = init?.method ?? "GET";
+      ops.push(`${method} ${url.pathname}`);
 
       if (url.pathname === "/v2/notes" && method === "GET") {
-        return new Response(JSON.stringify({ data: storedNotes }), { status: 200 });
+        const offset = Number(url.searchParams.get("offset") ?? "0");
+        const limit = Number(url.searchParams.get("limit") ?? "50");
+        return new Response(
+          JSON.stringify({ data: storedNotes.slice(offset, offset + limit) })
+        );
       }
       if (url.pathname === "/v2/notes" && method === "POST") {
+        if (failNextPost) {
+          failNextPost = false;
+          return new Response("bad request", { status: 400 });
+        }
         const body = JSON.parse(String(init?.body)) as {
           data: { title: string; content: string };
         };
@@ -353,9 +427,7 @@ describe("Attio CRM sync safety & idempotency", () => {
           title: body.data.title,
           content_plaintext: body.data.content,
         });
-        return new Response(JSON.stringify({ data: { id: { note_id: id } } }), {
-          status: 200,
-        });
+        return new Response(JSON.stringify({ data: { id: { note_id: id } } }));
       }
       if (url.pathname.startsWith("/v2/notes/") && method === "DELETE") {
         const id = url.pathname.split("/").pop();
@@ -366,21 +438,26 @@ describe("Attio CRM sync safety & idempotency", () => {
       return new Response("unexpected", { status: 500 });
     }) as FetchLike;
 
+    const baseBooking = {
+      title: "Acme Demo",
+      organizerEmail: "alex@acme.example",
+      attendeeEmail: "ada@stripe.com",
+      attendeeName: "Ada",
+      leadUuid: "lead-1",
+      bookedBy: null,
+    };
+
+    // 1. Initial booking A
     const created = await upsertCalBookingRecord(
       {
         parentObject: "people",
         parentRecordId: "person_ada",
         booking: {
+          ...baseBooking,
           event: "BOOKING_CREATED",
-          bookingUid: "uid_1",
-          originalBookingUid: "uid_1",
-          title: "Acme Demo",
+          bookingUid: "uid_A",
+          originalBookingUid: "uid_A",
           startTime: "2026-12-01T15:00:00Z",
-          organizerEmail: "alex@acme.example",
-          attendeeEmail: "ada@stripe.com",
-          attendeeName: "Ada",
-          leadUuid: "lead-1",
-          bookedBy: null,
         },
       },
       mockFetch
@@ -388,53 +465,102 @@ describe("Attio CRM sync safety & idempotency", () => {
     expect(created.action).toBe("created");
     expect(storedNotes.length).toBe(1);
 
-    // Duplicate delivery is a no-op.
-    const duplicate = await upsertCalBookingRecord(
+    // 2. Duplicate delivery is unchanged.
+    const dup = await upsertCalBookingRecord(
       {
         parentObject: "people",
         parentRecordId: "person_ada",
         booking: {
+          ...baseBooking,
           event: "BOOKING_CREATED",
-          bookingUid: "uid_1",
-          originalBookingUid: "uid_1",
-          title: "Acme Demo",
+          bookingUid: "uid_A",
+          originalBookingUid: "uid_A",
           startTime: "2026-12-01T15:00:00Z",
-          organizerEmail: "alex@acme.example",
-          attendeeEmail: "ada@stripe.com",
-          attendeeName: "Ada",
-          leadUuid: "lead-1",
-          bookedBy: null,
         },
       },
       mockFetch
     );
-    expect(duplicate.action).toBe("unchanged");
+    expect(dup.action).toBe("unchanged");
+
+    // 3. Failed POST during update must NOT delete the existing note.
+    failNextPost = true;
+    await expect(
+      upsertCalBookingRecord(
+        {
+          parentObject: "people",
+          parentRecordId: "person_ada",
+          booking: {
+            ...baseBooking,
+            event: "BOOKING_RESCHEDULED",
+            bookingUid: "uid_B",
+            originalBookingUid: "uid_A",
+            startTime: "2026-12-02T15:00:00Z",
+          },
+        },
+        mockFetch
+      )
+    ).rejects.toThrow();
     expect(storedNotes.length).toBe(1);
 
-    // Reschedule replaces the single note keyed on originalBookingUid.
-    const rescheduled = await upsertCalBookingRecord(
+    // 4. First reschedule A -> B succeeds (POST before DELETE).
+    ops.length = 0;
+    const reschedB = await upsertCalBookingRecord(
       {
         parentObject: "people",
         parentRecordId: "person_ada",
         booking: {
+          ...baseBooking,
           event: "BOOKING_RESCHEDULED",
-          bookingUid: "uid_2",
-          originalBookingUid: "uid_1",
-          title: "Acme Demo",
-          startTime: "2026-12-03T16:00:00Z",
-          organizerEmail: "alex@acme.example",
-          attendeeEmail: "ada@stripe.com",
-          attendeeName: "Ada",
-          leadUuid: "lead-1",
-          bookedBy: null,
+          bookingUid: "uid_B",
+          originalBookingUid: "uid_A",
+          startTime: "2026-12-02T15:00:00Z",
         },
       },
       mockFetch
     );
-    expect(rescheduled.action).toBe("updated");
+    expect(reschedB.action).toBe("updated");
+    expect(ops.indexOf("POST /v2/notes")).toBeLessThan(ops.indexOf("DELETE /v2/notes/note_1"));
     expect(storedNotes.length).toBe(1);
-    expect(storedNotes[0]?.title).toContain("rescheduled");
-    expect(storedNotes[0]?.content_plaintext).toContain("uid_2");
+
+    // 5. Second reschedule B -> C (Cal.com sends rescheduleUid = uid_B) still updates the [cal:uid_A] note.
+    const reschedC = await upsertCalBookingRecord(
+      {
+        parentObject: "people",
+        parentRecordId: "person_ada",
+        booking: {
+          ...baseBooking,
+          event: "BOOKING_RESCHEDULED",
+          bookingUid: "uid_C",
+          originalBookingUid: "uid_B",
+          startTime: "2026-12-04T15:00:00Z",
+        },
+      },
+      mockFetch
+    );
+    expect(reschedC.action).toBe("updated");
+    expect(storedNotes.length).toBe(1);
+    expect(storedNotes[0]?.title).toContain("[cal:uid_A]");
+    expect(storedNotes[0]?.content_plaintext).toContain("Current Booking UID: uid_C");
+
+    // 6. Cancellation of C (Cal.com omits rescheduleUid) still updates the same [cal:uid_A] note.
+    const cancelledC = await upsertCalBookingRecord(
+      {
+        parentObject: "people",
+        parentRecordId: "person_ada",
+        booking: {
+          ...baseBooking,
+          event: "BOOKING_CANCELLED",
+          bookingUid: "uid_C",
+          originalBookingUid: "uid_C",
+          startTime: "2026-12-04T15:00:00Z",
+        },
+      },
+      mockFetch
+    );
+    expect(cancelledC.action).toBe("updated");
+    expect(storedNotes.length).toBe(1);
+    expect(storedNotes[0]?.title).toContain("cancelled");
+    expect(storedNotes[0]?.title).toContain("[cal:uid_A]");
   });
 });
 
@@ -456,7 +582,6 @@ describe("Slack error checking and shadow-mode gating", () => {
   test("allows shadow channel posts in staging when INBOUND_MODE=shadow without requiring ENVIRONMENT=production", async () => {
     process.env.ENVIRONMENT = "staging";
     process.env.INBOUND_MODE = "shadow";
-    process.env.INBOUND_LIVE_ENABLED = "false";
     process.env.SLACK_BOT_TOKEN = "xoxb-test";
 
     let sentCount = 0;
@@ -465,13 +590,11 @@ describe("Slack error checking and shadow-mode gating", () => {
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }) as FetchLike;
 
-    // Non-shadow post is still skipped in staging.
     expect(await postSlackMessage("C_PROD", "prod msg", { fetchFn: mockFetch })).toBe(
       "skipped"
     );
     expect(sentCount).toBe(0);
 
-    // Shadow post succeeds in staging without unlocking ENVIRONMENT=production.
     expect(
       await postSlackMessage("C_SHADOW", "shadow msg", {
         shadow: true,
