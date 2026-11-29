@@ -1,10 +1,13 @@
 name: Inbound Delivery Watchdog
 
-# Independent silent-failure monitor: checks Slack delivery cadence every 15m
-# without relying on Vercel, Trigger.dev, or an LLM. State persists via actions/cache.
+# Independent silent-failure monitor: checks Slack delivery cadence without
+# relying on Vercel, Trigger.dev, or an LLM. State persists via actions/cache.
+#
+# Uncomment the `schedule:` trigger below once WATCHDOG_SLACK_BOT_TOKEN and
+# SLACK_LEADS_CHANNEL_ID / SLACK_MEETINGS_CHANNEL_ID are configured in repo settings.
 on:
-  schedule:
-    - cron: "7,22,37,52 * * * *"
+  # schedule:
+  #   - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
     inputs:
       apply:
@@ -52,7 +55,7 @@ jobs:
             bun scripts/channel-watchdog.ts
           fi
       - name: Save watchdog state
-        if: always() && (github.event_name == 'schedule' || inputs.apply)
+        if: always() && hashFiles('.watchdog/state.json') != '' && (github.event_name == 'schedule' || inputs.apply)
         uses: actions/cache/save@v4
         with:
           path: .watchdog

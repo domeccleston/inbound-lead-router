@@ -1,6 +1,22 @@
 {
   "name": "inbound-lead-router",
   "version": "0.1.0",
+  "description": "Lightweight, fork-and-deploy inbound lead router: real-time enrichment, CRM owner stickiness, Cal.com instant booking, Trigger.dev async recovery, and an independent Slack delivery watchdog.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/domeccleston/inbound-lead-router.git"
+  },
+  "keywords": [
+    "gtm",
+    "revops",
+    "lead-routing",
+    "inbound-sales",
+    "cal-com",
+    "attio",
+    "trigger-dev",
+    "hono"
+  ],
   "private": true,
   "type": "module",
   "scripts": {
