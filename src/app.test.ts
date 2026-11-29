@@ -1,7 +1,16 @@
 import { createHmac } from "node:crypto";
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { createInboundApp } from "./app";
 import { normalizeCalWebhook } from "./integrations/cal";
+
+const ORIGINAL_ENV = { ...process.env };
+
+afterEach(() => {
+  process.env.ENVIRONMENT = ORIGINAL_ENV.ENVIRONMENT;
+  process.env.ROUTER_TEST_TOKEN = ORIGINAL_ENV.ROUTER_TEST_TOKEN;
+  process.env.CAL_WEBHOOK_SECRET = ORIGINAL_ENV.CAL_WEBHOOK_SECRET;
+  process.env.TRIGGER_SECRET_KEY = ORIGINAL_ENV.TRIGGER_SECRET_KEY;
+});
 
 function createTestApp() {
   const dispatched: Array<{ taskId: string; idempotencyKey: string }> = [];
@@ -32,6 +41,103 @@ describe("HTTP router", () => {
     expect(body.wouldRedirectTo).toContain("cal.com/team/acme-sales/us-enterprise");
     expect(body.wouldRedirectTo).toContain("email=ada%40stripe.com");
     expect(dispatched.length).toBe(0);
+  });
+
+  test("gates ?is_test=1 and / demo page behind ROUTER_TEST_TOKEN in production", async () => {
+    process.env.ENVIRONMENT = "production";
+    delete process.env.ROUTER_TEST_TOKEN;
+
+    let enrichCalls = 0;
+    const app = createInboundApp({
+      enrichCompany: async () => {
+        enrichCalls++;
+        return {
+          name: "Stripe",
+          employees: 8_000,
+          funding: 8_700_000_000,
+          industry: "Fintech",
+          country: "US",
+          canonicalDomain: null,
+        };
+      },
+      lookupAccountOwner: async () => null,
+      dispatchTask: async () => ({ queued: true, runId: "run_1" }),
+      postSlack: async () => "skipped",
+    });
+
+    // Disabled completely in production when ROUTER_TEST_TOKEN is unset.
+    const blockedRoot = await app.request("/");
+    expect(blockedRoot.status).toBe(404);
+
+    const blockedTest = await app.request("/r?email=ada@stripe.com&is_test=1");
+    expect(blockedTest.status).toBe(403);
+    expect(enrichCalls).toBe(0);
+
+    // Allowed with matching header or query token when configured.
+    process.env.ROUTER_TEST_TOKEN = "secret-qa-token";
+
+    const wrongToken = await app.request("/r?email=ada@stripe.com&is_test=1", {
+      headers: { "x-router-test-token": "wrong" },
+    });
+    expect(wrongToken.status).toBe(403);
+    expect(enrichCalls).toBe(0);
+
+    const headerOk = await app.request("/r?email=ada@stripe.com&is_test=1", {
+      headers: { "x-router-test-token": "secret-qa-token" },
+    });
+    expect(headerOk.status).toBe(200);
+    expect(enrichCalls).toBe(1);
+
+    const queryOk = await app.request(
+      "/r?email=ada@stripe.com&is_test=1&test_token=secret-qa-token"
+    );
+    expect(queryOk.status).toBe(200);
+    const queryBody = (await queryOk.json()) as { wouldRedirectTo: string };
+    expect(queryBody.wouldRedirectTo).not.toContain("test_token");
+
+    const rootOk = await app.request("/", {
+      headers: { "x-router-test-token": "secret-qa-token" },
+    });
+    expect(rootOk.status).toBe(200);
+  });
+
+  test("enforces sync latency budget while preserving fast CRM owner lookup", async () => {
+    const app = createInboundApp({
+      syncBudgetMs: 40,
+      enrichCompany: async () => {
+        await new Promise((r) => setTimeout(r, 200));
+        return {
+          name: "Slow Corp",
+          employees: 500,
+          funding: null,
+          industry: null,
+          country: "US",
+          canonicalDomain: null,
+        };
+      },
+      lookupAccountOwner: async () => ({
+        email: "alex@acme.example",
+        bookingUrl: "https://cal.com/team/acme-sales/alex",
+      }),
+      dispatchTask: async () => ({ queued: true, runId: "run_1" }),
+      postSlack: async () => "skipped",
+    });
+
+    const res = await app.request("/r?email=pat@slow-owned.com&is_test=1");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      decision: {
+        tier: string | number;
+        accountOwnerEmail: string | null;
+        showBooking: boolean;
+      };
+      meta: { timedOut: boolean; durationMs: number };
+    };
+    expect(body.meta.timedOut).toBe(true);
+    expect(body.meta.durationMs).toBeLessThan(150);
+    expect(body.decision.tier).toBe("unresolved");
+    expect(body.decision.accountOwnerEmail).toBe("alex@acme.example");
+    expect(body.decision.showBooking).toBe(true);
   });
 
   test("GET /r issues 303 redirect to Cal.com for qualified leads and dispatches background job", async () => {
@@ -118,6 +224,31 @@ describe("HTTP router", () => {
     expect(dispatched.some((d) => d.idempotencyKey === "cal:BOOKING_CREATED:cal_uid_123")).toBe(
       true
     );
+  });
+
+  test("POST /api/webhooks/cal returns 503 when Trigger.dev is unconfigured instead of silently dropping", async () => {
+    process.env.CAL_WEBHOOK_SECRET = "test-cal-secret";
+    delete process.env.TRIGGER_SECRET_KEY;
+
+    const app = createInboundApp();
+    const raw = JSON.stringify({
+      triggerEvent: "BOOKING_CREATED",
+      payload: {
+        uid: "cal_uid_unconfigured",
+        title: "Acme Demo",
+        startTime: "2026-12-01T15:00:00Z",
+        organizer: { email: "alex@acme.example" },
+        attendees: [{ email: "ada@stripe.com", name: "Ada Lovelace" }],
+      },
+    });
+    const sig = createHmac("sha256", "test-cal-secret").update(raw).digest("hex");
+
+    const res = await app.request("/api/webhooks/cal", {
+      method: "POST",
+      headers: { "x-cal-signature-256": sig },
+      body: raw,
+    });
+    expect(res.status).toBe(503);
   });
 
   test("normalizeCalWebhook preserves originalBookingUid across reschedules and extracts booked-by SDR credit", () => {

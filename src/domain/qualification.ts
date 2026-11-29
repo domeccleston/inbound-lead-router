@@ -3,7 +3,9 @@ import {
   EXCLUDED_AUTOBOOK_COUNTRIES,
   PRODUCT_HELP_VALUES,
   QUALIFICATION_CRITERIA,
+  type QualificationCriteria,
 } from "../config/routing";
+import { normalizeCountryCode } from "./country";
 import { hasOrgDomain, isFreeEmailDomain, isUniversityDomain } from "./email";
 
 export interface CompanyEnrichment {
@@ -39,7 +41,8 @@ export function leadTierLabel(tier: LeadTier): string {
 
 export function qualifyLead(
   domain: string,
-  enrichment: Pick<CompanyEnrichment, "employees" | "funding">
+  enrichment: Pick<CompanyEnrichment, "employees" | "funding">,
+  criteria: QualificationCriteria = QUALIFICATION_CRITERIA
 ): QualificationResult {
   if (isFreeEmailDomain(domain)) {
     return { qualified: false, reason: "free_email_domain" };
@@ -49,13 +52,13 @@ export function qualifyLead(
   }
   if (
     enrichment.employees !== null &&
-    enrichment.employees >= QUALIFICATION_CRITERIA.minEmployees
+    enrichment.employees >= criteria.minEmployees
   ) {
     return { qualified: true, reason: "employees" };
   }
   if (
     enrichment.funding !== null &&
-    enrichment.funding >= QUALIFICATION_CRITERIA.minFundingUsd
+    enrichment.funding >= criteria.minFundingUsd
   ) {
     return { qualified: true, reason: "funding" };
   }
@@ -68,13 +71,14 @@ export function qualifyLead(
 export function assignLeadTier(
   employeeCount: number | null,
   qualified: boolean,
-  enrichmentRan: boolean
+  enrichmentRan: boolean,
+  criteria: QualificationCriteria = QUALIFICATION_CRITERIA
 ): LeadTier {
   if (qualified) return 1;
   if (!enrichmentRan) return 3;
   if (employeeCount === null) return "unresolved";
-  if (employeeCount >= 100) return 1;
-  if (employeeCount >= 30) return 2;
+  if (employeeCount >= criteria.minEmployees) return 1;
+  if (employeeCount >= criteria.tier2MinEmployees) return 2;
   return 3;
 }
 
@@ -102,14 +106,29 @@ export function shouldSendToCrm(
   return !isSupportInquiry(help, support);
 }
 
+export function isCountryExcludedFromAutobook(
+  country?: string | null,
+  excludedCountries: ReadonlySet<string> = EXCLUDED_AUTOBOOK_COUNTRIES
+): boolean {
+  const normalizedCode = normalizeCountryCode(country);
+  if (!normalizedCode) return false;
+  for (const entry of excludedCountries) {
+    const entryCode = normalizeCountryCode(entry) ?? entry.toUpperCase().trim();
+    if (entryCode === normalizedCode) return true;
+  }
+  return false;
+}
+
 export interface BookingEligibilityInput {
   email: string;
   domain: string;
   qualified: boolean;
   tier: LeadTier;
+  hasAccountOwner?: boolean;
   help?: string | null;
   support?: string | null;
   hqCountry?: string | null;
+  excludedCountries?: ReadonlySet<string>;
 }
 
 export function shouldShowBookingRedirect(
@@ -126,22 +145,22 @@ export function shouldShowBookingRedirect(
     return false;
   }
 
-  const normalizedCountry = input.hqCountry?.toUpperCase().trim() ?? "";
-  if (
-    normalizedCountry &&
-    EXCLUDED_AUTOBOOK_COUNTRIES.has(normalizedCountry)
-  ) {
+  if (isCountryExcludedFromAutobook(input.hqCountry, input.excludedCountries)) {
     return false;
   }
 
+  // Existing CRM-owned accounts always route straight to their AE's calendar,
+  // bypassing size thresholds and enrichment misses.
+  if (input.hasAccountOwner) {
+    return true;
+  }
+
   // Example policy: non-US `.org` domains often represent NGOs/schools; route async.
-  const isKnownNonUs =
-    Boolean(normalizedCountry) &&
-    normalizedCountry !== "US" &&
-    normalizedCountry !== "UNITED STATES";
+  const normalizedCountry = normalizeCountryCode(input.hqCountry);
+  const isKnownNonUs = Boolean(normalizedCountry) && normalizedCountry !== "US";
   if (isKnownNonUs && hasOrgDomain(input.domain)) {
     return false;
   }
 
-  return input.qualified || input.tier === 1;
+  return input.qualified;
 }

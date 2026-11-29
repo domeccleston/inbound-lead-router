@@ -1,3 +1,8 @@
+import {
+  resolveSalesRegion,
+  type SalesRegion,
+} from "../domain/country";
+
 /**
  * Single source of truth for your inbound routing rules.
  *
@@ -10,14 +15,33 @@ export type RoutingSegment =
   | "US Mid-market"
   | "US SMB"
   | "EMEA Enterprise"
-  | "EMEA SMB";
+  | "EMEA SMB"
+  | "APAC";
 
-export const QUALIFICATION_CRITERIA = {
-  /** Minimum employee headcount to auto-qualify for instant booking. */
-  minEmployees: 100,
+export interface QualificationCriteria {
+  /** Minimum employee headcount to auto-qualify for instant booking (Tier 1). */
+  minEmployees: number;
   /** Alternative funding threshold (USD) for smaller high-growth startups. */
+  minFundingUsd: number;
+  /** Minimum employee headcount for Tier 2 (below Tier 1, above Tier 3). */
+  tier2MinEmployees: number;
+}
+
+export const QUALIFICATION_CRITERIA: QualificationCriteria = {
+  minEmployees: 100,
   minFundingUsd: 10_000_000,
-} as const;
+  tier2MinEmployees: 30,
+};
+
+/**
+ * Fallback region when company HQ and GeoIP country are both unknown.
+ * Override via `DEFAULT_REGION` (`"US"` | `"EMEA"` | `"APAC"`). Defaults to `"US"`.
+ */
+export function getDefaultRegion(): SalesRegion {
+  const raw = process.env.DEFAULT_REGION?.trim().toUpperCase();
+  if (raw === "EMEA" || raw === "APAC" || raw === "US") return raw;
+  return "US";
+}
 
 /**
  * Territory booking URLs (Cal.com team round-robin links).
@@ -40,6 +64,9 @@ export function getSegmentUrls(): Record<RoutingSegment, string> {
     "EMEA SMB":
       process.env.EMEA_SMB_BOOKING_URL ||
       "https://cal.com/team/acme-sales/emea-smb",
+    APAC:
+      process.env.APAC_BOOKING_URL ||
+      "https://cal.com/team/acme-sales/apac",
   };
 }
 
@@ -72,22 +99,26 @@ export const PRODUCT_HELP_VALUES = new Set([
 
 /**
  * Countries excluded from automatic self-serve booking redirects (optional).
+ * Accepts ISO-2 codes (e.g. `"RU"`) or full names (e.g. `"Russia"`); normalized automatically.
  * Matching leads still enter the CRM for async SDR review.
  */
 export const EXCLUDED_AUTOBOOK_COUNTRIES = new Set<string>([]);
 
 /**
  * Territory resolver: plain TypeScript — easy to read, test, and backtest.
+ *
+ * Maps Americas (US, CA, LATAM) to US segments, EMEA countries to EMEA segments,
+ * APAC countries to APAC, and unknown countries to `getDefaultRegion()`.
  */
 export function resolveTerritory(
   companyCountry: string | null,
-  employeeCount: number | null
+  employeeCount: number | null,
+  defaultRegion: SalesRegion = getDefaultRegion()
 ): { segment: RoutingSegment; bookingUrl: string } {
   const urls = getSegmentUrls();
-  const normalized = companyCountry?.toUpperCase().trim() ?? "";
-  const isUS = normalized === "US" || normalized === "UNITED STATES";
+  const region = resolveSalesRegion(companyCountry, defaultRegion);
 
-  if (isUS) {
+  if (region === "US") {
     if (employeeCount !== null && employeeCount >= 500) {
       return { segment: "US Enterprise", bookingUrl: urls["US Enterprise"] };
     }
@@ -95,6 +126,10 @@ export function resolveTerritory(
       return { segment: "US Mid-market", bookingUrl: urls["US Mid-market"] };
     }
     return { segment: "US SMB", bookingUrl: urls["US SMB"] };
+  }
+
+  if (region === "APAC") {
+    return { segment: "APAC", bookingUrl: urls.APAC };
   }
 
   if (employeeCount !== null && employeeCount >= 250) {

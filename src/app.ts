@@ -1,6 +1,7 @@
+import { timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import {
   deterministicLeadUuid,
   extractDomainFromEmail,
@@ -20,7 +21,10 @@ import {
   normalizeCalWebhook,
   type CalWebhookPayload,
 } from "./integrations/cal";
-import { enrichCompanyRealtime } from "./integrations/enrichment";
+import {
+  EMPTY_ENRICHMENT,
+  enrichCompanyRealtime,
+} from "./integrations/enrichment";
 import { postSlackMessage } from "./integrations/slack";
 import {
   dispatchBackgroundTask,
@@ -32,7 +36,10 @@ export interface RouterDeps {
   lookupAccountOwner: (domain: string) => Promise<AccountOwner | null>;
   dispatchTask: typeof dispatchBackgroundTask;
   postSlack: typeof postSlackMessage;
+  syncBudgetMs?: number;
 }
+
+const DEFAULT_SYNC_BUDGET_MS = 2_500;
 
 const DEFAULT_DEPS: RouterDeps = {
   enrichCompany: enrichCompanyRealtime,
@@ -40,6 +47,61 @@ const DEFAULT_DEPS: RouterDeps = {
   dispatchTask: dispatchBackgroundTask,
   postSlack: postSlackMessage,
 };
+
+function getSyncBudgetMs(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+    return override;
+  }
+  const envVal = Number(process.env.SYNC_ENRICHMENT_BUDGET_MS);
+  return Number.isFinite(envVal) && envVal > 0 ? envVal : DEFAULT_SYNC_BUDGET_MS;
+}
+
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  fallback: T
+): Promise<{ value: T; timedOut: boolean }> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise
+        .then((value) => ({ value, timedOut: false }))
+        .catch(() => ({ value: fallback, timedOut: false })),
+      new Promise<{ value: T; timedOut: boolean }>((resolve) => {
+        timer = setTimeout(() => resolve({ value: fallback, timedOut: true }), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function constantTimeEquals(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * In non-production environments, `?is_test=1` and the `/` demo UI are open for
+ * frictionless local development. In `ENVIRONMENT=production`, both require a
+ * matching `ROUTER_TEST_TOKEN` via `x-router-test-token` header or `test_token`
+ * query param (and are disabled completely if `ROUTER_TEST_TOKEN` is unset).
+ */
+function isTestAccessAllowed(c: Context, queryTestToken?: string): boolean {
+  if (process.env.ENVIRONMENT !== "production") return true;
+  const expected = process.env.ROUTER_TEST_TOKEN?.trim();
+  if (!expected) return false;
+
+  const provided =
+    c.req.header("x-router-test-token")?.trim() ||
+    queryTestToken?.trim() ||
+    new URL(c.req.url).searchParams.get("test_token")?.trim();
+
+  if (!provided) return false;
+  return constantTimeEquals(expected, provided);
+}
 
 function appendQueryParams(baseUrl: string, params: URLSearchParams): string {
   const qs = params.toString();
@@ -57,24 +119,40 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
 
   app.get("/health", (c) => c.json({ ok: true, mode: resolveInboundMode() }));
 
-  app.get("/", (c) => c.html(readPublicFile("index.html")));
+  app.get("/", (c) => {
+    if (!isTestAccessAllowed(c)) {
+      return c.text("Not found", 404);
+    }
+    return c.html(readPublicFile("index.html"));
+  });
+
   app.get("/thanks.html", (c) => c.html(readPublicFile("thanks.html")));
 
   async function handleInboundSubmission(
     fields: Record<string, string>,
-    ipCountry: string | null
+    ipCountry: string | null,
+    testAccessAllowed: boolean
   ) {
     const startTime = performance.now();
     const fallbackBase =
       process.env.FALLBACK_SUCCESS_URL || "/thanks.html";
 
     const isTest = fields.is_test === "1" || fields.is_test === "true";
+    if (isTest && !testAccessAllowed) {
+      return {
+        isTest: true,
+        status: 403 as const,
+        redirectUrl: fallbackBase,
+        body: { error: "test_mode_forbidden" },
+      };
+    }
+
     const email = (fields.email ?? "").trim();
     const leadUuid = deterministicLeadUuid("form", fields.id ?? fields.submission_id);
 
     const forwardParams = new URLSearchParams();
     for (const [k, v] of Object.entries(fields)) {
-      if (v && k !== "is_test") forwardParams.set(k, v);
+      if (v && k !== "is_test" && k !== "test_token") forwardParams.set(k, v);
     }
     forwardParams.set("lead_uuid", leadUuid);
 
@@ -93,29 +171,35 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
     const skipEnrichment =
       isFreeEmailDomain(domain) || isUniversityDomain(domain);
 
-    const [enrichment, accountOwner] = skipEnrichment
-      ? [
-          {
-            name: null,
-            employees: null,
-            funding: null,
-            industry: null,
-            country: null,
-            canonicalDomain: null,
-          },
-          null,
-        ]
-      : await Promise.all([
-          deps.enrichCompany(domain),
-          deps.lookupAccountOwner(domain),
-        ]);
+    const budgetMs = getSyncBudgetMs(deps.syncBudgetMs);
+    let timedOut = false;
 
-    // If enrichment resolved a canonical domain different from email domain, check owner there too.
-    const resolvedOwner =
-      accountOwner ??
-      (enrichment.canonicalDomain
-        ? await deps.lookupAccountOwner(enrichment.canonicalDomain)
-        : null);
+    let enrichment: CompanyEnrichment = { ...EMPTY_ENRICHMENT };
+    let accountOwner: AccountOwner | null = null;
+
+    if (!skipEnrichment) {
+      const [enrichRes, ownerRes] = await Promise.all([
+        withTimeout(deps.enrichCompany(domain), budgetMs, { ...EMPTY_ENRICHMENT }),
+        withTimeout(deps.lookupAccountOwner(domain), budgetMs, null),
+      ]);
+      enrichment = enrichRes.value;
+      accountOwner = ownerRes.value;
+      timedOut = enrichRes.timedOut || ownerRes.timedOut;
+    }
+
+    // If enrichment resolved a canonical domain different from email domain, check owner there too
+    // within whatever sync budget remains.
+    let resolvedOwner = accountOwner;
+    if (!resolvedOwner && enrichment.canonicalDomain) {
+      const remainingMs = Math.max(200, budgetMs - (performance.now() - startTime));
+      const canonicalOwnerRes = await withTimeout(
+        deps.lookupAccountOwner(enrichment.canonicalDomain),
+        remainingMs,
+        null
+      );
+      resolvedOwner = canonicalOwnerRes.value;
+      if (canonicalOwnerRes.timedOut) timedOut = true;
+    }
 
     const decision = evaluateLeadRoute({
       leadUuid,
@@ -143,7 +227,7 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
       : fallbackUrl;
 
     const durationMs = performance.now() - startTime;
-    logRoutingDecision(decision, { durationMs, isTest });
+    logRoutingDecision(decision, { durationMs, isTest, timedOut });
 
     // Side effects run asynchronously and never run in `?is_test=1` dry-run mode.
     let backgroundDispatch: { queued: boolean; runId: string | null } = {
@@ -169,18 +253,22 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
         `inbound-lead:${leadUuid}`
       );
 
-      // If Trigger.dev isn't configured, post a concise inline Slack alert (prod-guarded).
+      // If Trigger.dev isn't configured, post a concise inline Slack alert (never block redirect).
       if (!backgroundDispatch.queued) {
-        await deps.postSlack(
-          process.env.SLACK_LEADS_CHANNEL_ID,
-          [
-            `${decision.qualified ? "✅" : "ℹ️"} *Inbound lead*: ${enrichment.name ?? domain}`,
-            `• *Email:* ${email}`,
-            `• *Tier:* ${decision.tierLabel} (${decision.qualificationReason})`,
-            `• *Route:* ${decision.accountOwnerEmail ? `Owner (${decision.accountOwnerEmail})` : decision.segment ?? "Fallback"}`,
-            `• *Booking shown:* ${decision.showBooking ? "Yes" : "No"}`,
-          ].join("\n")
-        );
+        try {
+          await deps.postSlack(
+            process.env.SLACK_LEADS_CHANNEL_ID,
+            [
+              `${decision.qualified ? "✅" : "ℹ️"} *Inbound lead*: ${enrichment.name ?? domain}`,
+              `• *Email:* ${email}`,
+              `• *Tier:* ${decision.tierLabel} (${decision.qualificationReason})`,
+              `• *Route:* ${decision.accountOwnerEmail ? `Owner (${decision.accountOwnerEmail})` : decision.segment ?? "Fallback"}`,
+              `• *Booking shown:* ${decision.showBooking ? "Yes" : "No"}`,
+            ].join("\n")
+          );
+        } catch (err) {
+          console.error("[slack] inline lead alert failed:", err);
+        }
       }
     }
 
@@ -194,6 +282,7 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
         wouldRedirectTo: finalUrl,
         meta: {
           durationMs: Math.round(durationMs),
+          timedOut,
           ipCountry,
           mode: resolveInboundMode(),
           backgroundDispatch,
@@ -209,8 +298,17 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
   app.get("/r", async (c) => {
     const fields = Object.fromEntries(new URL(c.req.url).searchParams.entries());
     const ipCountry = c.req.header("x-vercel-ip-country") ?? null;
-    const outcome = await handleInboundSubmission(fields, ipCountry);
-    if (outcome.isTest) return c.json(outcome.body);
+    const outcome = await handleInboundSubmission(
+      fields,
+      ipCountry,
+      isTestAccessAllowed(c, fields.test_token)
+    );
+    if (outcome.status === 403) {
+      return c.json(outcome.body, 403);
+    }
+    if (outcome.isTest) {
+      return c.json(outcome.body);
+    }
     return c.redirect(outcome.redirectUrl, outcome.status);
   });
 
@@ -224,8 +322,17 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
       if (typeof v === "string") fields[k] = v;
     }
     const ipCountry = c.req.header("x-vercel-ip-country") ?? null;
-    const outcome = await handleInboundSubmission(fields, ipCountry);
-    if (outcome.isTest) return c.json(outcome.body);
+    const outcome = await handleInboundSubmission(
+      fields,
+      ipCountry,
+      isTestAccessAllowed(c, fields.test_token)
+    );
+    if (outcome.status === 403) {
+      return c.json(outcome.body, 403);
+    }
+    if (outcome.isTest) {
+      return c.json(outcome.body);
+    }
     return c.redirect(outcome.redirectUrl, outcome.status);
   });
 
@@ -274,6 +381,17 @@ export function createInboundApp(overrides: Partial<RouterDeps> = {}) {
       { mode, booking },
       `cal:${booking.event}:${booking.bookingUid}`
     );
+
+    if (!dispatch.queued) {
+      return c.json(
+        {
+          error: "Background task runner not configured or unavailable",
+          bookingUid: booking.bookingUid,
+          dispatch,
+        },
+        503
+      );
+    }
 
     return c.json(
       { accepted: true, mode, bookingUid: booking.bookingUid, dispatch },

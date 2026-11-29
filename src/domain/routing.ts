@@ -1,4 +1,10 @@
-import { resolveTerritory, type RoutingSegment } from "../config/routing";
+import {
+  QUALIFICATION_CRITERIA,
+  resolveTerritory,
+  type QualificationCriteria,
+  type RoutingSegment,
+} from "../config/routing";
+import { normalizeCountryCode, type SalesRegion } from "./country";
 import {
   assignLeadTier,
   leadTierLabel,
@@ -24,6 +30,9 @@ export interface RoutingDecisionInput {
   help?: string | null;
   support?: string | null;
   ipCountry?: string | null;
+  criteria?: QualificationCriteria;
+  defaultRegion?: SalesRegion;
+  excludedCountries?: ReadonlySet<string>;
 }
 
 export interface RoutingDecision {
@@ -49,28 +58,39 @@ export interface RoutingDecision {
  * and returns a complete, auditable routing decision.
  */
 export function evaluateLeadRoute(input: RoutingDecisionInput): RoutingDecision {
+  const criteria = input.criteria ?? QUALIFICATION_CRITERIA;
   const enrichmentRan =
     !isFreeEmailDomain(input.domain) && !isUniversityDomain(input.domain);
 
-  const qualification = qualifyLead(input.domain, input.enrichment);
+  const qualification = qualifyLead(input.domain, input.enrichment, criteria);
   const tier = assignLeadTier(
     input.enrichment.employees,
     qualification.qualified,
-    enrichmentRan
+    enrichmentRan,
+    criteria
   );
 
-  // Fall back to GeoIP country if enrichment didn't return an HQ country.
-  const countryUsed = input.enrichment.country || input.ipCountry || null;
-  const territory = resolveTerritory(countryUsed, input.enrichment.employees);
+  // Normalize country from enrichment first, falling back to GeoIP header.
+  const countryUsed =
+    normalizeCountryCode(input.enrichment.country) ??
+    normalizeCountryCode(input.ipCountry) ??
+    null;
+  const territory = resolveTerritory(
+    countryUsed,
+    input.enrichment.employees,
+    input.defaultRegion
+  );
 
   const showBooking = shouldShowBookingRedirect({
     email: input.email,
     domain: input.domain,
     qualified: qualification.qualified,
     tier,
+    hasAccountOwner: Boolean(input.accountOwner),
     help: input.help,
     support: input.support,
     hqCountry: countryUsed,
+    excludedCountries: input.excludedCountries,
   });
 
   return {
@@ -149,7 +169,7 @@ export function reconcileDeepEnrichment(input: {
  */
 export function logRoutingDecision(
   decision: RoutingDecision,
-  meta: { durationMs: number; isTest: boolean }
+  meta: { durationMs: number; isTest: boolean; timedOut?: boolean }
 ): void {
   console.log(
     JSON.stringify({
@@ -158,6 +178,7 @@ export function logRoutingDecision(
       submitted_domain: decision.submittedDomain,
       canonical_domain: decision.canonicalDomain,
       enrichment_ran: decision.enrichmentRan,
+      enrichment_timed_out: Boolean(meta.timedOut),
       qualified: decision.qualified,
       qualification_reason: decision.qualificationReason,
       tier: decision.tier,
