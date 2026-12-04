@@ -7,6 +7,16 @@ Routes Contact Sales form submissions to the right Cal.com booking link on submi
 
 > **Reference implementation, not a generic framework.** This repo is extracted from real production inbound routing setups and is intentionally opinionated around **Hono, Cal.com, Attio, Slack, Trigger.dev, and PDL/Parallel**. It is meant to be read, forked, and adapted to your own stack and rules rather than installed as a plug-and-play library.
 
+## Adapt with an AI Agent
+
+This repo ships with [`AGENTS.md`](AGENTS.md) so you can hand it directly to Claude Code, Cursor, Codex, or Grok Bot to adapt into your own stack (territories, thresholds, HubSpot/Salesforce, Calendly, or custom enrichment) while preserving production invariants like non-blocking 303 redirects, shadow-mode rollout, and free-mail CRM guards:
+
+```text
+Read AGENTS.md in this repo, ask me the discovery questions to map our territories,
+qualification rules, CRM, and scheduler, then adapt the router and verify with
+`bun run check` and `bun run backtest`.
+```
+
 ## Quickstart
 
 Requires [Bun](https://bun.sh/) 1.2+. Works locally with mock data and no API keys.
@@ -90,6 +100,7 @@ vercel deploy
 ## Structure
 
 ```text
+AGENTS.md                  Agent-native setup, discovery interview, vendor swap playbooks, and rollout guards
 src/config/routing.ts      Territories, thresholds, rep links, exclusions
 src/domain/                Country normalization, qualification, tiers, routing, UUIDv8 dedupe
 src/integrations/          Enrichment (PDL + Parallel async polling, SSRF-safe redirects), Attio, Cal.com HMAC, Slack, Trigger.dev
